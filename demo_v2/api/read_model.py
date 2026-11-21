@@ -161,23 +161,28 @@ def trade_view(row):
 def kpi(repository, filters):
     # Stream narrow financial columns; never materialize history, provenance or
     # an unbounded ID set. All financial arithmetic remains exact Decimal.
-    positive = negative = opened = break_even = total = 0
-    fees = cash = Decimal(0)
     with repository.database.connect() as conn:
         conn.execute("BEGIN")
-        source, where, params = _selection(conn, filters)
-        for row in conn.execute("SELECT p.result,p.status,p.buy_fee_text,p.sell_fee_text" + source + where, params):
-            total += 1
-            positive += row["result"] == "POSITIVE"
-            negative += row["result"] == "NEGATIVE"
-            opened += row["status"] == "OPEN"
-            break_even += row["result"] == "BREAK_EVEN"
-            fees += decimal(row["buy_fee_text"]) + decimal(row["sell_fee_text"] or "0")
-        # Select the narrow position cohort before ledger lookup. Reversing this
-        # join makes every ledger row fetch a wide historical position by PK.
-        ledger_source = source + " CROSS JOIN demo_v2_ledger l ON l.position_id=p.id"
-        cash = sum((decimal(row[0]) for row in conn.execute(
-            "SELECT l.amount_text" + ledger_source + where, params)), Decimal(0))
+        return cohort_kpi(conn, filters)
+
+
+def cohort_kpi(conn, filters):
+    """Shared exact totals; export calls this inside its own consistent snapshot."""
+    positive = negative = opened = break_even = total = 0
+    fees = cash = Decimal(0)
+    source, where, params = _selection(conn, filters)
+    for row in conn.execute("SELECT p.result,p.status,p.buy_fee_text,p.sell_fee_text" + source + where, params):
+        total += 1
+        positive += row["result"] == "POSITIVE"
+        negative += row["result"] == "NEGATIVE"
+        opened += row["status"] == "OPEN"
+        break_even += row["result"] == "BREAK_EVEN"
+        fees += decimal(row["buy_fee_text"]) + decimal(row["sell_fee_text"] or "0")
+    # Select the narrow position cohort before ledger lookup. Reversing this
+    # join makes every ledger row fetch a wide historical position by PK.
+    ledger_source = source + " CROSS JOIN demo_v2_ledger l ON l.position_id=p.id"
+    cash = sum((decimal(row[0]) for row in conn.execute(
+        "SELECT l.amount_text" + ledger_source + where, params)), Decimal(0))
     return dict(wallet=text(cash),positive=positive,negative=negative,total_trades=total,
         open=opened,break_even=break_even,
         success_rate=text(Decimal(positive)*100/(positive+negative)) if positive+negative else None,

@@ -1,4 +1,5 @@
 import {test,expect} from '@playwright/test';
+import {checkTradeExport} from './trade_exports.mjs';
 const prefix='/demo/api/v1';
 async function login(page){
   await page.goto('./');await expect(page.locator('#login-form')).toBeVisible();
@@ -97,6 +98,7 @@ async function checkNotificationSettings(page){
 test('real cookie login, server cohorts/pagination/detail, complete rule actions, confirmed resets and logout',async({page})=>{
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   await login(page);
+  await checkTradeExport(page);
   await checkNotificationSettings(page);
   await page.locator('[data-nav=trades]').last().click();
   const kpi=await api(page,'/kpi');

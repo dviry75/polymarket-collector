@@ -20,6 +20,7 @@ from .runtime import DemoRuntime
 from .resources import ResourceMonitor
 from .decision_worker import DecisionWorkerUnavailable
 from .notifications import Notifications
+from .trade_exports import TradeExports
 
 
 def create_app(config: DemoConfig | None = None, *, providers: Providers | None = None) -> FastAPI:
@@ -37,6 +38,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
 
     resources=ResourceMonitor(settings.data_dir,decision_pid=lambda:runtime.owner.process.pid if runtime.owner.alive else None)
     notifications=Notifications(repository,registry,settings.mail,resources=resources)
+    exports=TradeExports(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -45,8 +47,10 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
             await asyncio.to_thread(auth.initialize)
             await resources.start()
             await notifications.start()
+            await exports.start()
             yield
         finally:
+            await exports.close()
             await notifications.close()
             await resources.close()
             await runtime.close()
@@ -56,6 +60,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
         description="Isolated simulated trading only. Cookie auth and X-Demo-CSRF on writes. Financial decimals are JSON strings.")
     app.state.resources = resources
     app.state.notifications = notifications
+    app.state.exports = exports
     app.state.config = settings
     app.state.database = database
     app.state.health = registry

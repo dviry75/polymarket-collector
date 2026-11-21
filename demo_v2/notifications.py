@@ -150,7 +150,7 @@ class MailConfig:
             username=env.get('DEMO_SMTP_USERNAME',''),password=env.get('DEMO_SMTP_PASSWORD',''),
             security=env.get('DEMO_SMTP_SECURITY','STARTTLS'))
 
-    def send(self, item):
+    def send(self, item, *, attachment=None):
         message=EmailMessage()
         message['From']=self.sender
         message['To']=item['recipient']  # One recipient per envelope; no address leakage.
@@ -158,6 +158,9 @@ class MailConfig:
         message['Date']=formatdate(localtime=False)
         message['Message-ID']='<'+item['id']+'@'+self.sender.rsplit('@',1)[1]+'>'
         message.set_content(item['body'])
+        if attachment is not None:
+            message.add_attachment(attachment.read_bytes(),maintype='application',
+                subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet',filename=attachment.name)
         context=ssl.create_default_context()
         client=None
         try:

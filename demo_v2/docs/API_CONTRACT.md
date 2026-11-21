@@ -105,3 +105,15 @@ Changing preferences cancels pending old-preference messages as before. Shared
 report times, periodic hours and resource thresholds retain their existing
 semantics. The explicitly confirmed test action targets all saved recipients,
 including recipients that opted out of automatic alerts.
+
+## Manual filtered Excel email export
+
+GET/POST `/demo/api/v1/trade-exports`: authenticated recipient/status listing and
+explicit CSRF-protected submission. POST body contains `recipient`, `filters`
+(exact TradeFilter, without pagination) and UUID-v4 `request_id`; HTTP 202 means
+queued or previously accepted under the same idempotency key. One recipient from
+the fixed user-requested list, one active background job globally, bounded XLSX
+and independent of automatic notification opt-ins. Summary and all matching
+trades share a read-only DB snapshot at worker start. SENT is SMTP acceptance;
+UNKNOWN is terminal and never automatically resent. Full contract, limits,
+permissions and UI semantics: `FILTERED_TRADE_EXPORT.md`.

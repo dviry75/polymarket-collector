@@ -70,6 +70,9 @@ export function createClient(base = '/demo/api/v1', transport = globalThis.fetch
     kpi: (query, signal) => request('/kpi' + queryString(query), { signal }),
     markets: () => request('/markets'),
     health: () => request('/health'),
+    tradeExports: () => request('/trade-exports'),
+    /** @param {string} recipient @param {Record<string,string>} filters @param {string} requestId */
+    exportTrades: (recipient, filters, requestId) => request('/trade-exports',{method:'POST',body:{recipient,filters,request_id:requestId}}),
     notifications: () => request('/notifications'),
     /** @param {unknown} settings @param {number} revision */
     saveNotifications: (settings,revision) => request('/notifications',{method:'PUT',body:{settings,expected_revision:revision}}),

@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, UUID4
 
 from ..domain.trading import FrozenModel, RuleSpec
 from ..persistence.repository import dump
@@ -43,6 +43,22 @@ class Reset(FrozenModel):
 class NotificationUpdate(FrozenModel):
     settings: NotificationSettings
     expected_revision: Annotated[int,Field(ge=0)]
+
+
+class TradeExportRequest(FrozenModel):
+    recipient: str
+    filters: TradeFilter
+    request_id: UUID4
+
+
+@router.get('/trade-exports',tags=['Trades'])
+def trade_exports(request: Request):
+    return respond(request.app.state.exports.view())
+
+
+@router.post('/trade-exports',tags=['Trades'],status_code=202)
+def queue_trade_export(body: TradeExportRequest,request: Request,principal=Depends(require_demo_session)):
+    return respond(request.app.state.exports.enqueue(body.recipient,body.filters,body.request_id,principal.subject),202)
 
 
 @router.get('/notifications',tags=['Notifications'])

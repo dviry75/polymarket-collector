@@ -164,7 +164,8 @@ def test_fresh_process_blocks_live_imports_env_reads_and_network(tmp_path):
         asyncio.run(run())
         assert {name for name in sys.modules if name == "live" or name.startswith("live.")} == allowed
         assert not (temp / "poly_live.sqlite3").exists()
-        assert {p.name for p in (temp / "demo").iterdir()} == {"demo_v2.sqlite3"}
+        assert {p.name for p in (temp / "demo").iterdir()} == {"demo_v2.sqlite3", "trade-exports"}
+        assert {p.name for p in (temp / "demo" / "trade-exports").iterdir()} == {".lock", "jobs.json"}
         print("isolated startup and approved pure reuse passed")
     ''')
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1",
