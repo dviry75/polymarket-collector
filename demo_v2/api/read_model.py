@@ -122,7 +122,10 @@ def trade_page(repository, filters):
         query = ("WITH page AS MATERIALIZED (SELECT p.id,p.entry_at" + source + where
                  + " ORDER BY p.entry_at DESC,p.id DESC LIMIT ? OFFSET ?) "
                  "SELECT p.*,CAST(m.value AS INTEGER) AS serial_number,i.definition_id "
-                 "FROM page JOIN demo_v2_positions p ON p.id=page.id "
+                 # Keep the bounded page as the outer loop. With market filters,
+                 # SQLite can otherwise scan every wide historical position and
+                 # probe the ten-row page, despite materializing that page first.
+                 "FROM page CROSS JOIN demo_v2_positions p ON p.id=page.id "
                  f"JOIN demo_v2_instances i INDEXED BY {INSTANCE_IDENTITY_INDEX} ON i.id=p.instance_id "
                  "LEFT JOIN demo_v2_meta m ON m.key='trade_serial:'||p.id "
                  "ORDER BY page.entry_at DESC,page.id DESC")
@@ -170,7 +173,9 @@ def kpi(repository, filters):
             opened += row["status"] == "OPEN"
             break_even += row["result"] == "BREAK_EVEN"
             fees += decimal(row["buy_fee_text"]) + decimal(row["sell_fee_text"] or "0")
-        ledger_source = source + " JOIN demo_v2_ledger l ON l.position_id=p.id"
+        # Select the narrow position cohort before ledger lookup. Reversing this
+        # join makes every ledger row fetch a wide historical position by PK.
+        ledger_source = source + " CROSS JOIN demo_v2_ledger l ON l.position_id=p.id"
         cash = sum((decimal(row[0]) for row in conn.execute(
             "SELECT l.amount_text" + ledger_source + where, params)), Decimal(0))
     return dict(wallet=text(cash),positive=positive,negative=negative,total_trades=total,

@@ -228,3 +228,13 @@ local and were not pushed to the public GitHub repository.
 
 Final validation before retry: all 471 DEMO backend tests passed; the focused
 read/index/filter/artifact suite passed 28 tests.
+
+The retry installed all six indexes and preserved 74,344 positions and 148,683
+ledger rows. A further production-plan check found that a 5m page still took
+11.671s: the outer query scanned all wide positions and probed the materialized
+ten-row page. The filtered ledger also drove from ledger rows and fetched wide
+positions. CROSS JOIN now preserves the page/cohort as the outer loop. Read-only
+probes of the corrected SQL on the retained database measured 0.057s for the
+5m page and 0.375s for its KPI. Query-plan regression tests cover actual page
+and ledger SQL with default, timeframe, asset and status filters. All 475 DEMO
+backend tests passed before the final code-only promotion.
