@@ -171,3 +171,39 @@ affected markets remain gated until fresh books recover. Database/auth/owner,
 discovery and research providers were healthy in the later health sample. No
 freshness, queue-age, exact-trigger or isolation guard was weakened to make the
 display green. All destructive/write-path tests used temporary/fake dependencies.
+
+
+## Growing-history timeout repair — 2026-11-21
+
+The installed guest release was `ce91284e095ecf27677a00c009f713f689f73ca3`.
+The UI reported timeouts for rules, trades and KPI together. Read-only inspection
+found 74,288 positions, 52,542 instances and a 1.64 GiB database. The app had
+357,623 memory-high events, with 384 MiB MemoryHigh / 512 MiB MemoryMax and
+no OOM kills. Clock synchronization was healthy. Shallow health and unauthenticated
+401 responses remained fast, so they did not validate the affected reads.
+
+Read-only page/KPI/rule-summary probes each exceeded their 15-second safety
+deadline. The default page query scanned the wide positions table and built a
+temporary sorting B-tree; summary queries had no narrow covering index and
+repeatedly read historical JSON-bearing table pages.
+
+The fix adds five rebuildable read indexes before runtime workers start: global
+entry-time pagination, narrow rule/financial cohorts, instance-scoped cohorts,
+and position/rule ledger amounts. Existing financial tables, schema-version
+checksum, record IDs, serial metadata and accounting values stay unchanged.
+Old code remains able to use the indexes on rollback. Conflicting definitions
+are rejected rather than silently trusted; index creation is transactional.
+
+Only the first promoted-release startup gets a 180-second health allowance for
+cold index creation. Normal request/auth deadlines and existing rollback checks
+stay unchanged. Ordinary VM deployment takes its online and stopped backups and
+verifies preserved IDs/private settings. No data pruning, reset, freshness-gate
+change, LIVE operation or authentication bypass is part of this repair.
+
+Regression tests require covering query plans without a temporary page sort and
+prove that upgrading an existing database preserves page/KPI/rule results,
+financial rows, serial metadata and the schema-version record.
+
+Validation before deployment: 98 targeted tests and all 470 DEMO backend tests
+passed with temporary databases/fake providers. The unchanged frontend is built
+from the exact committed source by the existing VM controller.

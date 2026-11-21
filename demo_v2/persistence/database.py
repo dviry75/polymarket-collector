@@ -46,4 +46,6 @@ class DemoDatabase:
 
     def migrate(self) -> None:
         from .migrations import migrate
+        from .read_indexes import ensure
         migrate(self)
+        ensure(self)

@@ -184,7 +184,10 @@ def update(bundle, expected):
         promote(release)
         switched = True
         run('systemctl','start',UNIT)
-        wait_alive()
+        # First startup can build additive read indexes over retained history.
+        # Only this cold promotion gets extra time; UI/auth/request deadlines
+        # and normal liveness/rollback checks remain unchanged.
+        wait_alive(timeout=180)
         if property_value('ActiveState') != 'active':
             raise RuntimeError('DEMO unit is not active')
         pid = property_value('MainPID')
