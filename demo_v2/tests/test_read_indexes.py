@@ -2,7 +2,7 @@
 import pytest
 
 from conftest import open_position
-from demo_v2.api.read_model import TradeFilter, TradeQuery, kpi, rule_summary, trade_page
+from demo_v2.api.read_model import TradeFilter, TradeQuery, kpi, rule_summary, trade_page, _selection
 from demo_v2.persistence.read_indexes import INDEXES, ensure
 
 
@@ -23,10 +23,14 @@ def test_common_reads_use_narrow_covering_indexes(repository, rule):
             ('SELECT amount_text FROM demo_v2_ledger WHERE position_id=?', ('fake',)),
         ]:
             assert 'COVERING INDEX demo_v2_read_' in plan(conn, sql, params)
+        source,where,params = _selection(conn,TradeFilter(timeframe='5m'))
+        filtered = plan(conn, 'SELECT p.result,p.status,p.buy_fee_text,p.sell_fee_text'+source+where,params)
+        assert 'COVERING INDEX demo_v2_read_instances_identity' in filtered
 
 
 def test_additive_upgrade_preserves_history_serials_and_schema_version(repository, rule):
     open_position(repository, rule)
+    before = (trade_page(repository, TradeQuery()), kpi(repository, TradeFilter()), rule_summary(repository, rule['id']))
     with repository.database.transaction() as conn:
         for name in INDEXES:
             conn.execute('DROP INDEX ' + name)
@@ -34,7 +38,6 @@ def test_additive_upgrade_preserves_history_serials_and_schema_version(repositor
         before_positions = [tuple(row) for row in conn.execute('SELECT * FROM demo_v2_positions')]
         before_ledger = [tuple(row) for row in conn.execute('SELECT * FROM demo_v2_ledger')]
         before_meta = [tuple(row) for row in conn.execute('SELECT * FROM demo_v2_meta ORDER BY key')]
-    before = (trade_page(repository, TradeQuery()), kpi(repository, TradeFilter()), rule_summary(repository, rule['id']))
     repository.database.migrate()
     ensure(repository.database)
     after = (trade_page(repository, TradeQuery()), kpi(repository, TradeFilter()), rule_summary(repository, rule['id']))

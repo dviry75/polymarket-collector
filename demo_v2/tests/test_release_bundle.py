@@ -79,3 +79,23 @@ def test_deployment_preserves_private_preferences_sessions_and_trade_serials(rep
         conn.execute("UPDATE demo_v2_meta SET value='changed-fake-preferences' WHERE key='notification_settings'")
     with pytest.raises(RuntimeError,match='preferences'):
         updater.verify_settings(before)
+
+
+def test_frontend_check_selects_demo_vhost_and_keeps_exact_hash_gate(tmp_path,monkeypatch):
+    import demo_v2.deploy.update_release as updater
+    names=('index.html','src/app.js','src/resources.js','src/pipeline.js','src/typography.css')
+    for name in names:
+        p=tmp_path/'frontend/demo'/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(name.encode())
+    requests=[]
+    def opened(request,timeout):
+        assert request.get_header('Host')=='demo-poly.dvirtechnologies.com'
+        assert timeout==5
+        name=request.full_url.removeprefix('http://127.0.0.1:8080/demo/')
+        requests.append(name)
+        return io.BytesIO(name.encode())
+    monkeypatch.setattr(updater,'urlopen',opened)
+    updater.verify_frontend(tmp_path)
+    assert tuple(requests)==names
+    monkeypatch.setattr(updater,'urlopen',lambda *a,**kw:io.BytesIO(b'wrong virtual host'))
+    with pytest.raises(RuntimeError,match='does not match release'):
+        updater.verify_frontend(tmp_path)

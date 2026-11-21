@@ -9,6 +9,7 @@ from pydantic import Field, model_validator, field_validator
 
 from ..domain.models import Asset, Timeframe
 from ..domain.trading import FrozenModel, Side, decimal, text
+from ..persistence.read_indexes import INSTANCE_IDENTITY_INDEX
 
 
 class TradeFilter(FrozenModel):
@@ -103,7 +104,10 @@ def _selection(conn, filters):
         clauses.append("demo_entry_movement(p.entry_provenance_json)")
     source = " FROM demo_v2_positions p"
     if filters.asset is not None or filters.timeframe is not None or elapsed_filter:
-        source += " JOIN demo_v2_instances i ON i.id=p.instance_id"
+        # SQLite otherwise prefers the unique PK and reads a wide market row
+        # for every position, despite the available covering identity index.
+        # Startup installs and validates this index before serving any reads.
+        source += f" JOIN demo_v2_instances i INDEXED BY {INSTANCE_IDENTITY_INDEX} ON i.id=p.instance_id"
     return source, (" WHERE " + " AND ".join(clauses)) if clauses else "", params
 
 
@@ -119,7 +123,7 @@ def trade_page(repository, filters):
                  + " ORDER BY p.entry_at DESC,p.id DESC LIMIT ? OFFSET ?) "
                  "SELECT p.*,CAST(m.value AS INTEGER) AS serial_number,i.definition_id "
                  "FROM page JOIN demo_v2_positions p ON p.id=page.id "
-                 "JOIN demo_v2_instances i ON i.id=p.instance_id "
+                 f"JOIN demo_v2_instances i INDEXED BY {INSTANCE_IDENTITY_INDEX} ON i.id=p.instance_id "
                  "LEFT JOIN demo_v2_meta m ON m.key='trade_serial:'||p.id "
                  "ORDER BY page.entry_at DESC,page.id DESC")
         items = []

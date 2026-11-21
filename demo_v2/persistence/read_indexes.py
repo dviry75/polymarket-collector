@@ -1,6 +1,9 @@
 """Additive, rebuildable read indexes; no research rows or schema versions change."""
 
+INSTANCE_IDENTITY_INDEX = 'demo_v2_read_instances_identity'
+
 INDEXES = {
+    INSTANCE_IDENTITY_INDEX: ('demo_v2_instances', 'id,definition_id,starts_at,ends_at'),
     'demo_v2_read_positions_time': ('demo_v2_positions', 'entry_at DESC,id DESC'),
     'demo_v2_read_positions_summary': ('demo_v2_positions',
         'rule_id,status,result,buy_fee_text,sell_fee_text,net_pnl_text,instance_id,side,entry_at,id'),

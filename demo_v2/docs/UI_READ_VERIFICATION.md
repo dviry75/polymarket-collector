@@ -187,7 +187,7 @@ deadline. The default page query scanned the wide positions table and built a
 temporary sorting B-tree; summary queries had no narrow covering index and
 repeatedly read historical JSON-bearing table pages.
 
-The fix adds five rebuildable read indexes before runtime workers start: global
+The fix adds six rebuildable read indexes before runtime workers start: global
 entry-time pagination, narrow rule/financial cohorts, instance-scoped cohorts,
 and position/rule ledger amounts. Existing financial tables, schema-version
 checksum, record IDs, serial metadata and accounting values stay unchanged.
@@ -207,3 +207,24 @@ financial rows, serial metadata and the schema-version record.
 Validation before deployment: 98 targeted tests and all 470 DEMO backend tests
 passed with temporary databases/fake providers. The unchanged frontend is built
 from the exact committed source by the existing VM controller.
+
+First deployment correctly rolled code back when its loopback artifact probe
+selected the business site's default nginx vhost and received 404. Artifact
+verification now selects Host demo-poly.dvirtechnologies.com explicitly and still
+requires exact frontend hashes. Two verified backups from that attempt were
+losslessly compressed and read back byte-for-byte before retaining their gzip
+versions, leaving space for fresh backups on the retry.
+
+The five initial indexes already reduced read-only probes to page 0.674s, full
+KPI 0.734s and all three rule summaries 0.298s. A 5m filter still exceeded 12s:
+SQLite preferred the market table's unique PK over a covering compound index.
+The final fix also installs a narrow market-identity index and explicitly selects
+it for read-model joins. Startup validates its definition before serving requests.
+No market evidence is omitted from detail reads, and exact filter/accounting
+semantics remain covered by the existing tests.
+
+The user explicitly selected VM-only deployment; these repair commits remain
+local and were not pushed to the public GitHub repository.
+
+Final validation before retry: all 471 DEMO backend tests passed; the focused
+read/index/filter/artifact suite passed 28 tests.

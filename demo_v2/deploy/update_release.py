@@ -19,7 +19,7 @@ import tarfile
 import tempfile
 import time
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path('/opt/polymarket-demo-v2')
 UNIT = 'polymarket-demo-v2.service'
@@ -80,6 +80,18 @@ def wait_alive(timeout=25):
             pass
         time.sleep(1)
     raise RuntimeError('DEMO did not pass liveness verification')
+
+
+def verify_frontend(release):
+    for name in ('index.html','src/app.js','src/resources.js','src/pipeline.js','src/typography.css'):
+        # Loopback also hosts the business website. Select DEMO explicitly;
+        # the default nginx virtual host is not a deployment identity check.
+        request = Request('http://127.0.0.1:8080/demo/'+name,
+                          headers={'Host': 'demo-poly.dvirtechnologies.com'})
+        with urlopen(request,timeout=5) as response:
+            actual = hashlib.sha256(response.read()).hexdigest()
+        if actual != digest(release/'frontend/demo'/name):
+            raise RuntimeError('Served frontend does not match release: '+name)
 
 
 def state_ids():
@@ -193,11 +205,7 @@ def update(bundle, expected):
         pid = property_value('MainPID')
         if Path('/proc/'+pid+'/cwd').resolve() != release/'app':
             raise RuntimeError('Running process does not use the reviewed release')
-        for name in ('index.html','src/app.js','src/resources.js','src/pipeline.js','src/typography.css'):
-            with urlopen('http://127.0.0.1:8080/demo/'+name,timeout=5) as response:
-                actual = hashlib.sha256(response.read()).hexdigest()
-            if actual != digest(release/'frontend/demo'/name):
-                raise RuntimeError('Served frontend does not match release: '+name)
+        verify_frontend(release)
         current_ids = state_ids()
         if any(not ids <= current_ids[table] for table,ids in previous_ids.items()):
             raise RuntimeError('Existing DEMO records were not preserved')
