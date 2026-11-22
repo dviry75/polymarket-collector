@@ -117,3 +117,10 @@ and independent of automatic notification opt-ins. Summary and all matching
 trades share a read-only DB snapshot at worker start. SENT is SMTP acceptance;
 UNKNOWN is terminal and never automatically resent. Full contract, limits,
 permissions and UI semantics: `FILTERED_TRADE_EXPORT.md`.
+
+`pipeline.research_recorder` adds cached `active`, `reason`, `metrics`, `quality`,
+`queue_depth`, `bytes_used`, `warning` to authenticated health. OFF has no research
+files, writer or subscription demand. Budget warnings are `70_PERCENT` and
+`85_PERCENT`; fault/limit stop does not block trading health or auto-enable later.
+No public recording-control or history API is added. Internal chronological
+history and WAL-aware backup interfaces are documented in MARKET_RECORDER.md.

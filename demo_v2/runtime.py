@@ -20,11 +20,13 @@ from .providers.public_http import PublicHTTP
 from .providers.subscriptions import current_instances, subscription_demand
 from .providers.underlying import BinanceResearchProvider
 from .streams import ObservationRejected
+from .research.recorder import MarketRecorder, targets as research_targets
 
 
 class DemoRuntime:
     def __init__(self, config, repository, health, decisions, telemetry, providers=None,
                  *, clock=lambda:datetime.now(timezone.utc)):
+        self.recorder = MarketRecorder(config.research, clock=clock)
         self.config, self.repository, self.health, self.decisions = config, repository, health, decisions
         self.clock, self.telemetry = clock, telemetry
         self.providers = providers or Providers()
@@ -190,6 +192,7 @@ class DemoRuntime:
             try:
                 evidence = await provider.resolve(instance)
                 if evidence is not None:
+                    self.recorder.offer_resolution(evidence)
                     await self.command("resolve",evidence,reference=self.references.get(instance_id))
                     self.instances[instance_id] = instance_model(await asyncio.to_thread(self.repository.instance,instance_id))
             except Exception:
@@ -207,6 +210,9 @@ class DemoRuntime:
         demand = subscription_demand(instances,rules,self.projection["positions"],now,
             lambda rule,instance,at:entry_eligible(rule["spec"],instance,at) and self.dependencies(rule,instance)
                 and self.projection["counts"].get((rule["id"],instance.instance_id),0)<rule["spec"].entry_frequency)
+        if self.recorder.active:
+            extra = research_targets(instances, now)
+            demand = tuple({i.instance_id:i for i in (*demand,*extra)}.values())
         await data.set_subscriptions(demand)
         self.owner.retain_markets({i.instance_id for i in demand})
         if isinstance(data,MarketDataPool):
@@ -311,7 +317,7 @@ class DemoRuntime:
                 self.record("engine_worker",False,"DECISION_CONSUMER_STOPPED")
 
     def pipeline_health(self):
-        return {"owner_pid":self.projection["pid"],"owner_alive":self.owner.alive,
+        return {"research_recorder":self.recorder.status(),"owner_pid":self.projection["pid"],"owner_alive":self.owner.alive,
             "owner_last_rpc_seconds":self.owner.last_rpc_seconds,
             "projection_age_seconds":time.monotonic()-self._projection_at if self._projection_at else None,
             "loop_lag_seconds":self.loop_lag_seconds,"loop_lag_max_seconds":self.loop_lag_max_seconds,
@@ -447,6 +453,8 @@ class DemoRuntime:
                     on_issue=lambda code:self.issue("market_websocket",code),on_market_invalid=self.owner.invalidate_market)))
         if isinstance(self.providers.market_data,MarketDataPool):
             self.streams=self.providers.market_data.streams
+        if self.config.research.enabled:
+            self.tasks.append(asyncio.create_task(self.run_recorder(), name="demo-research-sampler"))
         for key,stream in self.streams.items():
             stream.on_state_change=lambda generation,active,k=key:self.owner.fence_stream(k,generation,active)
         self.engine_ok=True
@@ -466,6 +474,11 @@ class DemoRuntime:
         for name,operation,interval in jobs:
             self.tasks.append(asyncio.create_task(self._worker(name,operation,interval),name="demo-"+name))
 
+    async def run_recorder(self):
+        # Research preflight/SQLite startup must not delay the trading workers.
+        await self.recorder.start()
+        await self.recorder.run(lambda:self.providers.market_data,lambda:tuple(self.instances.values()))
+
     async def reset(self, factory=False):
         for stream in self.streams.values():
             stream.invalidate("EXPLICIT_SIMULATION_RESET")
@@ -481,6 +494,7 @@ class DemoRuntime:
 
     async def close(self):
         self._stop.set()
+        await self.recorder.close()
         if self.providers.market_data is not None:
             await self.providers.market_data.close()
         for task in self.all_tasks():

@@ -37,6 +37,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
     runtime=DemoRuntime(settings,repository,registry,decisions,telemetry,providers)
 
     resources=ResourceMonitor(settings.data_dir,decision_pid=lambda:runtime.owner.process.pid if runtime.owner.alive else None)
+    runtime.recorder.resource_snapshot=resources.snapshot
     notifications=Notifications(repository,registry,settings.mail,resources=resources)
     exports=TradeExports(settings)
 

@@ -1,0 +1,54 @@
+{
+  "accelerated_wall_seconds": 30.752597407903522,
+  "accelerated_cpu_seconds": 12.383163488,
+  "accelerated_writer_cpu_seconds": 7.703484662999999,
+  "real_cadence_wall_seconds": 30.042426105123013,
+  "real_cadence_cpu_seconds": 2.629528240999999,
+  "real_cadence_writer_cpu_seconds": 0.0923427650000006,
+  "asgi_health_baseline_p99_ms": 0.9099049493670464,
+  "asgi_health_recording_p99_ms": 3.649916034191847,
+  "logical_seconds": 3630,
+  "accelerated_seconds": 3600,
+  "real_cadence_seconds": 30,
+  "wall_runtime_seconds": 60.845444896956906,
+  "cpu_seconds": 15.020038376999999,
+  "baseline_shared_books_rss_bytes": 61685760,
+  "peak_rss_bytes": 68227072,
+  "incremental_rss_bytes": 6541312,
+  "files_bytes": {
+    "research.sqlite3": 13451264,
+    ".writer.lock": 0,
+    ".demo-market-research": 33
+  },
+  "total_final_bytes": 13451297,
+  "peak_all_files_bytes": 13587169,
+  "io_write_bytes": 615567360,
+  "io_read_bytes": 0,
+  "event_loop_lag_p99_ms": 1.2908649407327175,
+  "event_loop_lag_max_ms": 4.692377919331193,
+  "status": {
+    "active": false,
+    "configured_enabled": true,
+    "mode": "pilot",
+    "reason": "STOPPED",
+    "metrics": {
+      "capture_max_us": 2743,
+      "cycles": 3630,
+      "missing_market_samples": 0,
+      "run_elapsed_seconds": 3629.0,
+      "writer_cpu_seconds": 7.797792058,
+      "written_samples": 21780,
+      "duplicate_samples": 0,
+      "peak_storage_bytes": 13587169,
+      "queue_high_water": 2,
+      "writer_max_ms": 49,
+      "slow_batches": 0
+    },
+    "quality": {
+      "READY": 43560
+    },
+    "queue_depth": 0,
+    "bytes_used": 13484065,
+    "warning": ""
+  }
+}

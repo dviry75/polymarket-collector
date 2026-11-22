@@ -1,0 +1,506 @@
+"""Bounded best-level research recorder. No network or financial DB access."""
+import asyncio
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import fcntl
+import math
+from pathlib import Path
+import queue
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+
+from ..providers.subscriptions import current_instances
+
+RESERVE = 8 * 1024 * 1024
+APPLICATION_ID = 1146245715
+MARKER = "DEMO_OBSERVED_MARKET_RESEARCH_V1\n"
+
+
+@dataclass(frozen=True)
+class RecorderConfig:
+    enabled: bool = False
+    pilot: bool = True
+    root: Path | None = None
+    protected_dir: Path | None = None
+    budget_bytes: int = 200_000_000
+    free_floor_bytes: int = 4_000_000_000
+    duration_seconds: float = 86400
+    queue_cycles: int = 8
+    storage_approved: bool = False
+
+    def __post_init__(self):
+        limit = 200_000_000 if self.pilot else 250_000_000_000
+        if not RESERVE < self.budget_bytes <= limit:
+            raise ValueError('Research budget exceeds mode limit or lacks reserve')
+        if not math.isfinite(self.duration_seconds) or self.duration_seconds <= 0 or (self.pilot and self.duration_seconds > 86400):
+            raise ValueError('Pilot duration must be <=24h')
+        if not 1 <= self.queue_cycles <= 8 or self.free_floor_bytes < 0:
+            raise ValueError('Invalid recorder bounds')
+        if self.enabled and (not self.storage_approved or self.root is None):
+            raise ValueError('Explicit approved research storage required')
+        if self.root is not None:
+            raw = Path(self.root).absolute()
+            if raw != raw.resolve():
+                raise ValueError('Research path must not contain symlinks')
+            object.__setattr__(self, 'root', raw)
+
+    @classmethod
+    def from_env(cls, env):
+        return cls(enabled=env.get('DEMO_RESEARCH_ENABLED','false').lower()=='true',
+            pilot=env.get('DEMO_RESEARCH_MODE','pilot')!='continuous',
+            root=Path(env['DEMO_RESEARCH_DIR']) if env.get('DEMO_RESEARCH_DIR') else None,
+            storage_approved=env.get('DEMO_RESEARCH_STORAGE_APPROVED','false').lower()=='true',
+            budget_bytes=int(env.get('DEMO_RESEARCH_BUDGET_BYTES','200000000')),
+            duration_seconds=float(env.get('DEMO_RESEARCH_DURATION_SECONDS','86400')))
+
+
+def targets(instances, now):
+    return tuple(i for i in current_instances(instances, now).values()
+                 if i.definition.asset.value in {'BTC','ETH'}
+                 and i.definition.timeframe.value in {'5m','15m','1h'})
+
+
+def token_sample(data, instance, token, now):
+    shard = getattr(data, 'shards', {}).get(instance.definition.timeframe.value, data)
+    result = dict(state='NOT_LISTENING', generation=None, exchange_ms=None, receipt_ms=None,
+                  bid=None, bid_quantity=None, ask=None, ask_quantity=None)
+    if shard is None or getattr(shard,'token_map',{}).get(token) != instance:
+        return result
+    result['generation'] = shard.generation
+    book = shard.books.books.get(token)
+    result['state'] = 'AWAITING_SNAPSHOT'
+    if shard.status != 'CONNECTED' or not book or not book.snapshot_loaded or book.source_generation != shard.generation:
+        return result
+    result.update(exchange_ms=book.last_exchange_timestamp_ms, receipt_ms=book.last_received_at_ms)
+    if not book.ready:
+        return result
+    # The book and its quantities are copied without yielding; no mutation can
+    # interleave on the owning event loop. No advertised quote substitutes depth.
+    for side, price, levels in (('bid',book.best_bid,book.bids),('ask',book.best_ask,book.asks)):
+        result[side] = str(price) if price is not None else None
+        result[side+'_quantity'] = str(levels[price]) if price is not None else None
+    fresh = all(t is not None and 0 <= now.timestamp()*1000-t <= shard.stale_seconds*1000
+                for t in (book.last_exchange_timestamp_ms,book.last_received_at_ms))
+    if not fresh or not shard.token_ready(token):
+        result['state'] = 'STALE'
+    else:
+        result['state'] = 'EMPTY' if book.best_bid is None and book.best_ask is None else 'READY'
+    return result
+
+
+def capture(data, instances, now):
+    rows = []
+    for i in targets(instances,now):
+        metadata = dict(instance_id=i.instance_id,asset=i.definition.asset.value,timeframe=i.definition.timeframe.value,
+            condition_id=i.condition_id,up_token_id=i.up_token_id,down_token_id=i.down_token_id,
+            starts_at=i.starts_at.isoformat(),ends_at=i.ends_at.isoformat(),external_id=i.external_id,
+            slug=i.slug,metadata_source=i.metadata_source,family_id=i.definition.family_id,
+            family_provenance=i.definition.provenance,schema_version=1)
+        rows.append((metadata,int(now.timestamp()),now.astimezone(timezone.utc).isoformat(),
+                     token_sample(data,i,i.up_token_id,now),token_sample(data,i,i.down_token_id,now)))
+    return rows
+
+
+class ResearchStore:
+    def __init__(self, config):
+        self.config=config
+        self.root=config.root
+        if not self.root or not self.root.is_dir():
+            raise ValueError('Dedicated research directory must already exist')
+        marker=self.root/'.demo-market-research'
+        if not marker.is_file() or marker.is_symlink() or marker.read_text()!=MARKER:
+            raise ValueError('Operator-created research ownership marker required')
+        self.guard()
+        self._lock=(self.root/'.writer.lock').open('a')
+        try:
+            fcntl.flock(self._lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:
+            self._lock.close()
+            raise OSError('RESEARCH_WRITER_ALREADY_RUNNING') from None
+        target=self.root/'research.sqlite3'
+        if target.exists():
+            with sqlite3.connect(target.as_uri()+'?mode=ro',uri=True) as existing:
+                if existing.execute('PRAGMA application_id').fetchone()[0]!=APPLICATION_ID:
+                    raise ValueError('Refusing foreign research database')
+                if existing.execute('PRAGMA user_version').fetchone()[0]!=1:
+                    raise ValueError('Unsupported research schema')
+        self.db=sqlite3.connect(self.root/'research.sqlite3', timeout=0.2)
+        if self.db.execute('PRAGMA page_size').fetchone()[0]!=4096:
+            raise ValueError('Unsupported research page size')
+        self.db.execute('PRAGMA application_id='+str(APPLICATION_ID))
+        self.db.execute('PRAGMA user_version=1')
+        self.db.execute('PRAGMA foreign_keys=ON')
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('PRAGMA cache_size=-1024')
+        self.db.execute('PRAGMA temp_store=MEMORY')
+        self.db.execute('PRAGMA mmap_size=0')
+        self.db.execute('PRAGMA wal_autocheckpoint=128')
+        self.db.execute('PRAGMA journal_size_limit=0')
+        self.db.execute('PRAGMA max_page_count='+str((config.budget_bytes-RESERVE)//4096))
+        self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY CHECK(version=1));
+        INSERT OR IGNORE INTO schema_version VALUES(1);
+        CREATE TABLE IF NOT EXISTS catalog(instance_id TEXT PRIMARY KEY, metadata TEXT NOT NULL, resolution TEXT);
+        CREATE TABLE IF NOT EXISTS snapshots(instance_id TEXT NOT NULL REFERENCES catalog(instance_id),
+          second INTEGER NOT NULL, captured_at TEXT NOT NULL, up TEXT NOT NULL, down TEXT NOT NULL,
+          PRIMARY KEY(instance_id,second)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, started_at TEXT NOT NULL, stopped_at TEXT,
+          status TEXT NOT NULL, metrics TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gaps(run_id TEXT, at TEXT, reason TEXT, cycles INTEGER, samples INTEGER);
+        CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        UPDATE runs SET status='INTERRUPTED' WHERE stopped_at IS NULL;
+        ''')
+        self.duration_remaining=config.duration_seconds
+        if config.pilot:
+            now=time.time()
+            self.db.execute("INSERT OR IGNORE INTO control VALUES('pilot_started',?)",(str(now),))
+            self.db.execute("INSERT OR IGNORE INTO control VALUES('pilot_duration',?)",(str(config.duration_seconds),))
+            first=float(self.db.execute("SELECT value FROM control WHERE key='pilot_started'").fetchone()[0])
+            duration=min(config.duration_seconds,float(self.db.execute("SELECT value FROM control WHERE key='pilot_duration'").fetchone()[0]))
+            prior=self.db.execute('SELECT status,metrics FROM runs')
+            elapsed=sum(float(json.loads(m).get('run_elapsed_seconds',0))+(8 if status=='INTERRUPTED' else 0) for status,m in prior)
+            self.duration_remaining=min(duration-(now-first),duration-elapsed)
+            self.db.commit()
+            if now<first or self.duration_remaining<=0:
+                raise OSError('PILOT_WINDOW_EXHAUSTED_OR_CLOCK_BACKWARD')
+        self.run_id=uuid.uuid4().hex
+        self.db.execute('INSERT INTO runs VALUES(?,?,NULL,?,?)',
+                        (self.run_id,datetime.now(timezone.utc).isoformat(),'RECORDING','{}'))
+        self.db.commit()
+
+    def __del__(self):
+        # Also release ownership when initialization fails before close().
+        if hasattr(self,'db'):
+            self.db.close()
+        if hasattr(self,'_lock'):
+            self._lock.close()
+
+    def guard(self):
+        if self.root != self.root.resolve():
+            raise ValueError('Research root alias changed')
+        size=0
+        for path in self.root.rglob('*'):
+            if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
+                raise ValueError('Research files must not be aliases')
+            if path.is_file():
+                size+=path.stat().st_size
+        if size+RESERVE >= self.config.budget_bytes:
+            raise OSError('RESEARCH_BUDGET_RESERVE')
+        for directory in (self.root,self.config.protected_dir):
+            if directory is not None and shutil.disk_usage(directory).free < self.config.free_floor_bytes+RESERVE:
+                raise OSError('DISK_SAFETY_FLOOR')
+        self.bytes_used=size
+        self.peak_bytes=max(getattr(self,'peak_bytes',0),size)
+        self.warning='85_PERCENT' if size>=self.config.budget_bytes*.85 else '70_PERCENT' if size>=self.config.budget_bytes*.7 else ''
+        return size
+
+    def write(self, rows, metrics, gaps):
+        if len(rows)>6 or sum(len(json.dumps(row)) for row in rows)>65536:
+            raise ValueError('Research batch exceeds bounded six-market payload')
+        self.guard()
+        added=0
+        with self.db:
+            for metadata,second,at,up,down in rows:
+                key=metadata['instance_id']
+                encoded=json.dumps(metadata,sort_keys=True)
+                previous=self.db.execute('SELECT metadata FROM catalog WHERE instance_id=?',(key,)).fetchone()
+                if previous and previous[0]!=encoded:
+                    raise ValueError('RESEARCH_IDENTITY_CHANGED')
+                self.db.execute('INSERT OR IGNORE INTO catalog VALUES(?,?,NULL)',(key,encoded))
+                added+=self.db.execute('INSERT OR IGNORE INTO snapshots VALUES(?,?,?,?,?)',
+                    (key,second,at,json.dumps(up),json.dumps(down))).rowcount
+            for reason,cycles,samples in gaps:
+                self.db.execute('INSERT INTO gaps VALUES(?,?,?,?,?)',
+                    (self.run_id,datetime.now(timezone.utc).isoformat(),reason,cycles,samples))
+            self.db.execute('UPDATE runs SET metrics=? WHERE id=?',(json.dumps(metrics),self.run_id))
+        self.guard()  # includes the committed WAL before checkpoint
+        self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        return added
+
+    def link_resolution(self, evidence):
+        row=self.db.execute('SELECT metadata,resolution FROM catalog WHERE instance_id=?',(evidence.instance_id,)).fetchone()
+        if not row:
+            return False
+        metadata=json.loads(row[0])
+        if (evidence.source!='GAMMA_PUBLIC_CLOSED_UMA_RESOLVED' or
+            evidence.winner_token_id not in (metadata['up_token_id'],metadata['down_token_id'])):
+            raise ValueError('Unverified research resolution')
+        if row[1] is not None and json.loads(row[1])['winner_token_id']!=evidence.winner_token_id:
+            raise ValueError('Conflicting official research resolution')
+        self.guard()
+        with self.db:
+            self.db.execute('UPDATE catalog SET resolution=? WHERE instance_id=?',
+                (json.dumps(dict(winner_token_id=evidence.winner_token_id,resolved_at=evidence.resolved_at.isoformat(),source=evidence.source)),evidence.instance_id))
+        return True
+
+    def close(self, reason, metrics):
+        try:
+            with self.db:
+                self.db.execute('UPDATE runs SET stopped_at=?,status=?,metrics=? WHERE id=?',
+                    (datetime.now(timezone.utc).isoformat(),reason,json.dumps(metrics),self.run_id))
+            self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        finally:
+            self.db.close()
+            self._lock.close()
+
+    @staticmethod
+    def history(root, instance_id):
+        db=sqlite3.connect((Path(root)/'research.sqlite3').as_uri()+'?mode=ro',uri=True)
+        try:
+            for second,at,up,down in db.execute('SELECT second,captured_at,up,down FROM snapshots WHERE instance_id=? ORDER BY second',(instance_id,)):
+                yield dict(second=second,captured_at=at,up=json.loads(up),down=json.loads(down))
+        finally:
+            db.close()
+
+    @staticmethod
+    def backup(config, destination):
+        root=config.root.resolve()
+        destination=Path(destination).absolute()
+        if destination.parent!=root or destination.exists() or destination.name=='research.sqlite3':
+            raise ValueError('Backup needs a new file inside research root')
+        with (root/'.writer.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except OSError:
+                raise OSError('STOP_RECORDER_BEFORE_BACKUP') from None
+            source=root/'research.sqlite3'
+            if root!=config.root or any(p.is_symlink() for p in root.rglob('*')):
+                raise ValueError('Backup root aliases forbidden')
+            with sqlite3.connect(source.as_uri()+'?mode=ro',uri=True) as src:
+                src.execute('BEGIN')
+                src.execute('SELECT count(*) FROM sqlite_master').fetchone()
+                required=src.execute('PRAGMA page_count').fetchone()[0]*src.execute('PRAGMA page_size').fetchone()[0]+RESERVE
+                used=sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
+                if used+required>=config.budget_bytes:
+                    raise OSError('BACKUP_STORAGE_RESERVE')
+                for directory in (root,config.protected_dir):
+                    if directory is not None and shutil.disk_usage(directory).free<config.free_floor_bytes+required:
+                        raise OSError('BACKUP_STORAGE_RESERVE')
+                with sqlite3.connect(destination) as dst:
+                    src.backup(dst,pages=128)
+                    if dst.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
+                        raise OSError('BACKUP_INTEGRITY')
+
+
+
+
+class MarketRecorder:
+    def __init__(self, config, *, clock=lambda:datetime.now(timezone.utc), monotonic=time.monotonic):
+        self.config,self.clock,self.monotonic=config,clock,monotonic
+        self.active=False
+        self.reason='OFF'
+        self.metrics=Counter()
+        self.quality=Counter()
+        self.pending_gaps=Counter()
+        self.queue=queue.Queue(maxsize=config.queue_cycles)
+        self.thread=None
+        self._slow_cycles=0
+        self._pressure_cycles=0
+        self.resource_snapshot=lambda:None
+        self.stop_event=threading.Event()
+        self.started=self.deadline=None
+        self.duration_remaining=config.duration_seconds
+        self.last_second=None
+        self.bytes_used=0
+        self.warning=''
+
+    def counters(self):
+        return dict(self.metrics,quality=dict(self.quality))
+
+    def status(self):
+        return dict(active=self.active,configured_enabled=self.config.enabled,mode="pilot" if self.config.pilot else "continuous",reason=self.reason,metrics=dict(self.metrics),quality=dict(self.quality),
+                    queue_depth=self.queue.qsize(),bytes_used=self.bytes_used,warning=self.warning)
+
+    def stop(self, reason='STOPPED'):
+        self.active=False
+        self.reason=reason
+        self.stop_event.set()
+
+    def gap(self, reason, cycles, samples):
+        self.metrics['missed_cycles']+=cycles
+        self.metrics['missed_samples']+=samples
+        self.pending_gaps[(reason,'cycles')]+=cycles
+        self.pending_gaps[(reason,'samples')]+=samples
+
+    def offer_resolution(self, evidence):
+        if self.active:
+            try:
+                self.queue.put_nowait(('resolution',evidence))
+            except queue.Full:
+                self.metrics['resolution_queue_drops']+=1
+                self.stop('QUEUE_FULL')
+
+    def resource_pressure(self):
+        sample=self.resource_snapshot()
+        if sample is None:  # standalone controlled tests/tools have no app monitor
+            return ''
+        stamp=sample.get('sampled_at')
+        if stamp is None or not 0 <= (self.clock()-stamp).total_seconds() <= 6:
+            return 'TELEMETRY_STALE'
+        host=sample.get('host',{})
+        process=sample.get('process',{})
+        if host.get('ram_percent') is None or host.get('cpu_percent') is None:
+            return 'TELEMETRY_UNAVAILABLE'
+        if host['ram_percent']>=90 or (process.get('rss_bytes') or 0)>=384*1024*1024:
+            return 'MEMORY'
+        if host['cpu_percent']>=85:
+            return 'CPU'
+        return ''
+
+    def tick(self, data, instances):
+        if not self.active:
+            return
+        now_mono=self.monotonic()
+        if now_mono-self.started>=self.duration_remaining:
+            self.stop('PILOT_DURATION')
+            return
+        if now_mono<self.deadline:
+            return
+        pressure=self.resource_pressure()
+        self._pressure_cycles=self._pressure_cycles+1 if pressure else 0
+        if self._pressure_cycles>=3:
+            self.stop('RESOURCE_PRESSURE:'+pressure)
+            return
+        selected=targets(instances,self.clock())
+        missed=max(0,int(now_mono-self.deadline))
+        if missed:
+            self.gap('SCHEDULER_LATE',missed,missed*len(selected))
+            self._slow_cycles+=1
+            if self._slow_cycles>=3:
+                self.stop('SAMPLER_OVERLOAD')
+                return
+        else:
+            self._slow_cycles=0
+        self.deadline+=missed+1
+        now=self.clock()
+        second=int(now.timestamp())
+        if self.last_second is not None and second<=self.last_second:
+            self.gap('UTC_DUPLICATE_OR_BACKWARD',1,len(selected))
+            return
+        self.last_second=second
+        started=time.perf_counter()
+        rows=capture(data,selected,now)
+        self.metrics['capture_max_us']=max(self.metrics['capture_max_us'],int((time.perf_counter()-started)*1e6))
+        self.metrics['cycles']+=1
+        self.metrics['missing_market_samples']+=6-len(rows)
+        if len(rows)<6:
+            self.pending_gaps[('MARKET_UNAVAILABLE','samples')]+=6-len(rows)
+        for row in rows:
+            for token in row[3:]:
+                self.quality[token['state']]+=1
+        gaps=[(reason,self.pending_gaps[(reason,'cycles')],self.pending_gaps[(reason,'samples')])
+              for reason in {r for r,k in self.pending_gaps}]
+        try:
+            self.queue.put_nowait(('batch',(rows,self.counters(),gaps)))
+            self.pending_gaps.clear()
+        except queue.Full:
+            self.gap('QUEUE_FULL',1,len(rows))
+            self.stop('QUEUE_FULL')
+
+    def _writer(self):
+        store=None
+        writer_cpu_start=time.thread_time()
+        inflight=[]
+        try:
+            if self.stop_event.is_set():
+                return
+            store=ResearchStore(self.config)
+            self.duration_remaining=store.duration_remaining
+            self.started=self.monotonic()
+            self.deadline=self.started
+            if self.stop_event.is_set():
+                return
+            self.active=True
+            self.reason='RECORDING'
+            while not self.stop_event.is_set() or not self.queue.empty():
+                try:
+                    kind,item=self.queue.get(timeout=.2)
+                except queue.Empty:
+                    if self.monotonic()-self.started>=self.duration_remaining:
+                        self.stop('PILOT_DURATION')
+                    continue
+                start=time.monotonic()
+                self.metrics['run_elapsed_seconds']=max(0,self.monotonic()-self.started)
+                self.metrics['writer_cpu_seconds']=time.thread_time()-writer_cpu_start
+                if kind=='resolution':
+                    store.link_resolution(item)
+                else:
+                    rows,metrics,gaps=item
+                    inflight=rows
+                    added=store.write(rows,metrics,gaps)
+                    inflight=[]
+                    self.metrics['written_samples']+=added
+                    self.metrics['duplicate_samples']+=len(rows)-added
+                self.bytes_used=store.guard()
+                self.metrics['peak_storage_bytes']=store.peak_bytes
+                self.metrics['queue_high_water']=max(self.metrics['queue_high_water'],self.queue.qsize())
+                self.warning=store.warning
+                self.metrics['writer_max_ms']=max(self.metrics['writer_max_ms'],int((time.monotonic()-start)*1000))
+                if time.monotonic()-start>1:
+                    self.metrics['slow_batches']+=1
+                    if self.metrics['slow_batches']>=3:
+                        self.stop('WRITER_OVERLOAD')
+                else:
+                    self.metrics['slow_batches']=0
+        except Exception as exc:
+            self.stop('STORAGE_FAILURE:'+str(exc) if isinstance(exc,OSError) else 'RECORDER_FAILURE:'+type(exc).__name__)
+            # Include accepted-but-not-written cycles in fault accounting.
+            lost=len(inflight)
+            lost_cycles=int(bool(inflight))
+            while not self.queue.empty():
+                kind,item=self.queue.get_nowait()
+                if kind=='batch':
+                    lost+=len(item[0])
+                    lost_cycles+=1
+            self.gap('WRITE_FAILURE_OR_UNCERTAIN',lost_cycles,lost)
+            self.metrics['unwritten_cycles']+=lost_cycles
+        finally:
+            self.active=False
+            self.metrics['writer_cpu_seconds']=time.thread_time()-writer_cpu_start
+            if store:
+                self.metrics['run_elapsed_seconds']=max(0,self.monotonic()-self.started) if self.started is not None else 0
+                try:
+                    gaps=[(r,self.pending_gaps[(r,'cycles')],self.pending_gaps[(r,'samples')])
+                          for r in {reason for reason,k in self.pending_gaps}]
+                    store.write([],self.counters(),gaps)
+                except Exception:
+                    self.metrics['final_gap_persist_failed']+=1
+                try:
+                    # Small terminal record can use the reserved margin even
+                    # when normal sample admission has stopped at its budget.
+                    store.close(self.reason,self.counters())
+                except Exception:
+                    self.metrics['final_state_persist_failed']+=1
+                    store.db.close()
+                    store._lock.close()
+
+    async def start(self):
+        if self.config.enabled and not self.stop_event.is_set():
+            self.reason='STARTING'
+            self.thread=threading.Thread(target=self._writer,name='demo-research-writer',daemon=True)
+            self.thread.start()
+            while self.thread.is_alive() and self.reason=='STARTING':
+                await asyncio.sleep(.01)
+
+    async def run(self, get_data, get_instances):
+        while self.active:
+            try:
+                self.tick(get_data(),get_instances())
+            except Exception:
+                self.stop('CAPTURE_FAILURE')
+            await asyncio.sleep(.02)
+
+    async def close(self):
+        self.stop_event.set()
+        if self.active or self.reason=='STARTING':
+            self.stop()
+        if self.thread:
+            await asyncio.to_thread(self.thread.join,2)
+            if self.thread.is_alive():
+                self.reason='WRITER_STOP_PENDING'

@@ -49,3 +49,10 @@
   transactional DEMO metadata for allocation/backfill; keep financial schema and
   values unchanged. Backfill by entry time/UUID, then allocate by creation order.
   Preserve high-water mark across both resets; show serial in list/details/mail.
+
+- D-040 (2026-11-22, explicit approved implementation): Optional OFF-by-default
+  research recorder unions verified current BTC/ETH 5m/15m/1h demand with existing
+  rule/position demand (extends D-026 only while recording). One paired UP/DOWN
+  best-level snapshot per second, exact decimal strings, separate WAL research
+  database. No decision/accounting/model changes. Pilot activation and storage
+  allocation await separate explicit approval. See MARKET_RECORDER.md.

@@ -1,6 +1,6 @@
 """DEMO-only settings. No dotenv loader, trading credentials or LIVE fallback."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 import math
 import json
@@ -11,6 +11,7 @@ from typing import Mapping
 
 from .domain.fees import DEFAULT_FLAT_FEE, FlatFeePolicy
 from .notifications import MailConfig
+from .research.recorder import RecorderConfig
 
 
 def encoded_password_hash(value: str) -> bool:
@@ -52,6 +53,7 @@ class DemoConfig:
     recovery_stability_seconds: float = 2.0
     session_cookie_secure: bool = True
     flat_fee_per_action: Decimal = DEFAULT_FLAT_FEE
+    research: RecorderConfig = field(default_factory=RecorderConfig)
     mail: MailConfig = field(default_factory=MailConfig, repr=False)
 
     def __post_init__(self) -> None:
@@ -71,6 +73,10 @@ class DemoConfig:
         object.__setattr__(self, "additional_users", users)
         object.__setattr__(self, "flat_fee_per_action", FlatFeePolicy(self.flat_fee_per_action).per_action)
         root = Path(self.data_dir).expanduser().resolve()
+        research_root = self.research.root
+        if research_root is not None and (research_root == root or root in research_root.parents or research_root in root.parents):
+            raise ValueError("Research directory must be separate from financial data")
+        object.__setattr__(self, "research", replace(self.research, protected_dir=root))
         candidate = Path(self.db_path) if self.db_path else root / "demo_v2.sqlite3"
         target = candidate.expanduser().resolve()
         # A positive ownership rule also rejects symlink escapes and arbitrary
@@ -122,4 +128,5 @@ class DemoConfig:
             session_cookie_secure=env.get("DEMO_COOKIE_SECURE", "true").lower() != "false",
             flat_fee_per_action=env.get("DEMO_FLAT_FEE_PER_ACTION", "0.068"),
             mail=MailConfig.from_env(env),
+            research=RecorderConfig.from_env(env),
         )
