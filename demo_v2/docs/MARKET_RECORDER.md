@@ -99,3 +99,12 @@ Validation measurements are controlled fake fixtures only, including shared
 100-level books, realistic-length market IDs and rollover. ASGI `/health` request
 latencies are in-process probes without real-network/auth/financial-history load.
 Guest performance and larger real-world order books still need the approved pilot.
+
+
+## Follow-up storage/performance preparation
+
+See RECORDER_STORAGE_PREFLIGHT.md (2026-11-22) for the discovered used NTFS/USB2
+SSD, approval-required image/mapping/resize plan and checks against fallback.
+Production now requires a pinned dedicated ext4 guest mount and real cgroup
+admission. These additions reuse this recorder; no new feeds or resolutions.
+No infrastructure or pilot has been activated by the preparation task.

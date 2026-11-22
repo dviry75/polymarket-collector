@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import fcntl
 import math
 from pathlib import Path
@@ -15,6 +16,7 @@ import time
 import uuid
 
 from ..providers.subscriptions import current_instances
+from .storage import StorageFence, VolumeIdentity
 
 RESERVE = 8 * 1024 * 1024
 APPLICATION_ID = 1146245715
@@ -32,6 +34,9 @@ class RecorderConfig:
     duration_seconds: float = 86400
     queue_cycles: int = 8
     storage_approved: bool = False
+    require_volume: bool = True
+    require_cgroup: bool = True
+    volume: VolumeIdentity | None = None
 
     def __post_init__(self):
         limit = 200_000_000 if self.pilot else 250_000_000_000
@@ -53,6 +58,7 @@ class RecorderConfig:
     def from_env(cls, env):
         return cls(enabled=env.get('DEMO_RESEARCH_ENABLED','false').lower()=='true',
             pilot=env.get('DEMO_RESEARCH_MODE','pilot')!='continuous',
+            volume=VolumeIdentity.from_env(env),
             root=Path(env['DEMO_RESEARCH_DIR']) if env.get('DEMO_RESEARCH_DIR') else None,
             storage_approved=env.get('DEMO_RESEARCH_STORAGE_APPROVED','false').lower()=='true',
             budget_bytes=int(env.get('DEMO_RESEARCH_BUDGET_BYTES','200000000')),
@@ -110,10 +116,16 @@ class ResearchStore:
     def __init__(self, config):
         self.config=config
         self.root=config.root
+        self.fence=StorageFence(config)
+        self.fence.check()
         if not self.root or not self.root.is_dir():
             raise ValueError('Dedicated research directory must already exist')
         marker=self.root/'.demo-market-research'
-        if not marker.is_file() or marker.is_symlink() or marker.read_text()!=MARKER:
+        if not marker.is_file() or marker.is_symlink():
+            raise ValueError('Operator-created research ownership marker required')
+        with marker.open() as source:
+            marker_content=source.read(128)
+        if marker_content!=MARKER:
             raise ValueError('Operator-created research ownership marker required')
         self.guard()
         self._lock=(self.root/'.writer.lock').open('a')
@@ -182,6 +194,7 @@ class ResearchStore:
             self._lock.close()
 
     def guard(self):
+        self.fence.check()
         if self.root != self.root.resolve():
             raise ValueError('Research root alias changed')
         size=0
@@ -260,6 +273,7 @@ class ResearchStore:
 
     @staticmethod
     def backup(config, destination):
+        StorageFence(config).check()
         root=config.root.resolve()
         destination=Path(destination).absolute()
         if destination.parent!=root or destination.exists() or destination.name=='research.sqlite3':
@@ -291,7 +305,8 @@ class ResearchStore:
 
 
 class MarketRecorder:
-    def __init__(self, config, *, clock=lambda:datetime.now(timezone.utc), monotonic=time.monotonic):
+    def __init__(self, config, *, clock=lambda:datetime.now(timezone.utc), monotonic=time.monotonic, io_clock=time.monotonic):
+        self.io_clock=io_clock
         self.config,self.clock,self.monotonic=config,clock,monotonic
         self.active=False
         self.reason='OFF'
@@ -303,7 +318,10 @@ class MarketRecorder:
         self._slow_cycles=0
         self._pressure_cycles=0
         self.resource_snapshot=lambda:None
+        self._connections={}
+        self._coverage=Counter()
         self.stop_event=threading.Event()
+        self.last_progress=None
         self.started=self.deadline=None
         self.duration_remaining=config.duration_seconds
         self.last_second=None
@@ -311,13 +329,15 @@ class MarketRecorder:
         self.warning=''
 
     def counters(self):
-        return dict(self.metrics,quality=dict(self.quality))
+        return dict(self.metrics,quality=dict(self.quality),family_sampled_seconds=dict(self._coverage))
 
     def status(self):
-        return dict(active=self.active,configured_enabled=self.config.enabled,mode="pilot" if self.config.pilot else "continuous",reason=self.reason,metrics=dict(self.metrics),quality=dict(self.quality),
+        return dict(active=self.active,configured_enabled=self.config.enabled,mode="pilot" if self.config.pilot else "continuous",reason=self.reason,metrics=dict(self.metrics),quality=dict(self.quality),family_sampled_seconds=dict(self._coverage),
                     queue_depth=self.queue.qsize(),bytes_used=self.bytes_used,warning=self.warning)
 
     def stop(self, reason='STOPPED'):
+        if self.reason!=reason:
+            logging.getLogger('demo.research').warning('research_recorder_stopped reason=%s',reason)
         self.active=False
         self.reason=reason
         self.stop_event.set()
@@ -338,8 +358,8 @@ class MarketRecorder:
 
     def resource_pressure(self):
         sample=self.resource_snapshot()
-        if sample is None:  # standalone controlled tests/tools have no app monitor
-            return ''
+        if sample is None:
+            return 'CGROUP_UNAVAILABLE' if self.config.require_cgroup else ''
         stamp=sample.get('sampled_at')
         if stamp is None or not 0 <= (self.clock()-stamp).total_seconds() <= 6:
             return 'TELEMETRY_STALE'
@@ -347,6 +367,20 @@ class MarketRecorder:
         process=sample.get('process',{})
         if host.get('ram_percent') is None or host.get('cpu_percent') is None:
             return 'TELEMETRY_UNAVAILABLE'
+        if self.config.require_cgroup:
+            cgroup=sample.get('cgroup',{})
+            if cgroup.get('state')!='AVAILABLE':
+                return 'CGROUP_UNAVAILABLE'
+            current=cgroup.get('memory_current_bytes')
+            high=cgroup.get('memory_high_bytes')
+            maximum=cgroup.get('memory_max_bytes')
+            if current is None or (high is None and maximum is None):
+                return 'CGROUP_UNAVAILABLE'
+            limits=[n for n in (high,maximum) if n is not None]
+            if current+16*1024*1024>=min(limits):
+                return 'CGROUP_HEADROOM'
+            if any(cgroup.get('memory_events_delta',{}).get(key,0)>0 for key in ('high','max','oom','oom_kill')):
+                return 'CGROUP_MEMORY_EVENT'
         if host['ram_percent']>=90 or (process.get('rss_bytes') or 0)>=384*1024*1024:
             return 'MEMORY'
         if host['cpu_percent']>=85:
@@ -362,7 +396,15 @@ class MarketRecorder:
             return
         if now_mono<self.deadline:
             return
+        if self.thread is not None and self.last_progress is not None and self.io_clock()-self.last_progress>2:
+            self.gap('WRITER_STALLED',1,len(targets(instances,self.clock())))
+            self.stop('WRITER_STALLED')
+            return
         pressure=self.resource_pressure()
+        if pressure in {'CGROUP_HEADROOM','CGROUP_MEMORY_EVENT'}:
+            self.gap('RESOURCE_PRESSURE',1,len(targets(instances,self.clock())))
+            self.stop('RESOURCE_PRESSURE:'+pressure)
+            return
         self._pressure_cycles=self._pressure_cycles+1 if pressure else 0
         if self._pressure_cycles>=3:
             self.stop('RESOURCE_PRESSURE:'+pressure)
@@ -386,6 +428,29 @@ class MarketRecorder:
         self.last_second=second
         started=time.perf_counter()
         rows=capture(data,selected,now)
+        shards=getattr(data,'shards',{'default':data})
+        provider_reconnects=0
+        for key,shard in shards.items():
+            if shard is None:
+                continue
+            provider_reconnects+=getattr(shard,'reconnects',0)
+            previous=self._connections.get(key)
+            connected=getattr(shard,'status','')=='CONNECTED'
+            generation=getattr(shard,'generation',None)
+            if previous and previous['connected'] and not connected:
+                self.metrics['observed_disconnects']+=1
+                previous['lost_at']=now_mono
+            if previous and generation!=previous['generation']:
+                self.metrics['observed_generation_changes']+=1
+            if previous and previous.get('lost_at') is not None and connected:
+                relevant=[row for row in rows if key=='default' or row[0]['timeframe']==key]
+                if relevant and all(token['state'] in ('READY','EMPTY') for row in relevant for token in row[3:]):
+                    self.metrics['recovery_max_seconds']=max(self.metrics['recovery_max_seconds'],now_mono-previous['lost_at'])
+                    previous['lost_at']=None
+            self._connections[key]=dict(connected=connected,generation=generation,lost_at=previous.get('lost_at') if previous else None)
+        self.metrics['provider_reconnects']=provider_reconnects
+        for row in rows:
+            self._coverage[row[0]['asset']+'-'+row[0]['timeframe']]+=1
         self.metrics['capture_max_us']=max(self.metrics['capture_max_us'],int((time.perf_counter()-started)*1e6))
         self.metrics['cycles']+=1
         self.metrics['missing_market_samples']+=6-len(rows)
@@ -413,6 +478,7 @@ class MarketRecorder:
             store=ResearchStore(self.config)
             self.duration_remaining=store.duration_remaining
             self.started=self.monotonic()
+            self.last_progress=self.io_clock()
             self.deadline=self.started
             if self.stop_event.is_set():
                 return
@@ -437,6 +503,7 @@ class MarketRecorder:
                     inflight=[]
                     self.metrics['written_samples']+=added
                     self.metrics['duplicate_samples']+=len(rows)-added
+                self.last_progress=self.io_clock()
                 self.bytes_used=store.guard()
                 self.metrics['peak_storage_bytes']=store.peak_bytes
                 self.metrics['queue_high_water']=max(self.metrics['queue_high_water'],self.queue.qsize())
@@ -449,7 +516,7 @@ class MarketRecorder:
                 else:
                     self.metrics['slow_batches']=0
         except Exception as exc:
-            self.stop('STORAGE_FAILURE:'+str(exc) if isinstance(exc,OSError) else 'RECORDER_FAILURE:'+type(exc).__name__)
+            self.stop('STORAGE_FAILURE:'+str(exc) if isinstance(exc,OSError) and str(exc).isupper() else 'RECORDER_FAILURE:'+type(exc).__name__)
             # Include accepted-but-not-written cycles in fault accounting.
             lost=len(inflight)
             lost_cycles=int(bool(inflight))
@@ -482,6 +549,19 @@ class MarketRecorder:
 
     async def start(self):
         if self.config.enabled and not self.stop_event.is_set():
+            if self.config.require_cgroup:
+                deadline=time.monotonic()+6
+                while time.monotonic()<deadline:
+                    sample=self.resource_snapshot()
+                    if sample and sample.get('sampled_at') is not None and sample.get('host',{}).get('cpu_percent') is not None:
+                        break
+                    await asyncio.sleep(.05)
+                    if self.stop_event.is_set():
+                        return
+                pressure=self.resource_pressure()
+                if pressure:
+                    self.stop('RESOURCE_ADMISSION:'+pressure)
+                    return
             self.reason='STARTING'
             self.thread=threading.Thread(target=self._writer,name='demo-research-writer',daemon=True)
             self.thread.start()

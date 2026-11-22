@@ -21,7 +21,7 @@ def config(tmp_path):
     root=tmp_path/'research'
     root.mkdir()
     (root/'.demo-market-research').write_text(MARKER)
-    return RecorderConfig(enabled=True,root=root,storage_approved=True,free_floor_bytes=0)
+    return RecorderConfig(enabled=True,root=root,storage_approved=True,free_floor_bytes=0,require_volume=False,require_cgroup=False)
 
 
 def ws(market, now):

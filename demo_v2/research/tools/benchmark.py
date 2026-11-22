@@ -91,7 +91,7 @@ async def benchmark(seconds, real_seconds, temp_parent=None):
         start_io=io()
         cpu=time.process_time()
         wall_started=time.monotonic()
-        recorder=MarketRecorder(RecorderConfig(enabled=True,storage_approved=True,root=root,free_floor_bytes=0),
+        recorder=MarketRecorder(RecorderConfig(enabled=True,storage_approved=True,root=root,free_floor_bytes=0,require_volume=False,require_cgroup=False),
             clock=lambda:wall[0],monotonic=lambda:mono[0])
         await recorder.start()
         assert recorder.active,recorder.status()

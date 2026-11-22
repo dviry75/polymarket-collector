@@ -124,3 +124,12 @@ files, writer or subscription demand. Budget warnings are `70_PERCENT` and
 `85_PERCENT`; fault/limit stop does not block trading health or auto-enable later.
 No public recording-control or history API is added. Internal chronological
 history and WAL-aware backup interfaces are documented in MARKET_RECORDER.md.
+
+
+Resource telemetry adds optional cached `cgroup`: availability, memory current/
+high/max, memory events and deltas, optional CPU/I/O/pressure counters, including
+service children/cache. Unavailable cgroup is not a trading-readiness blocker;
+it prevents research admission. Research health adds bounded per-family sampled
+seconds and observed/provider reconnect/recovery counters. Durable quality is
+available from the offline read-only pilot report; sampled counts are not proof
+of successful writes. No new public control or unauthenticated pipeline API.

@@ -15,13 +15,15 @@ import time
 class ResourceMonitor:
     def __init__(self, data_dir, *, proc_root=Path('/proc'), interval=2.0,
                  clock=time.monotonic, cpu_clock=time.process_time,
-                 now=lambda: datetime.now(timezone.utc), decision_pid=None):
+                 now=lambda: datetime.now(timezone.utc), decision_pid=None, cgroup_root=Path('/sys/fs/cgroup')):
         self.data_dir, self.proc_root = Path(data_dir), Path(proc_root)
         self.interval, self.clock, self.cpu_clock, self.now = interval, clock, cpu_clock, now
         self._cpu_previous = self._network_previous = None
         self.decision_pid=decision_pid
         self._child_cpu=0.0
         self._child_identity=None
+        self.cgroup_root=Path(cgroup_root)
+        self._cgroup_previous=None
         self._task = None
         self._snapshot = self._empty()
 
@@ -124,6 +126,32 @@ class ResourceMonitor:
         page_size=os.sysconf("SC_PAGE_SIZE")
         return {"pid":pid,"rss_bytes":pages[1]*page_size,"virtual_memory_bytes":pages[0]*page_size}
 
+    def _cgroup(self):
+        memberships=(self.proc_root/'self/cgroup').read_text().splitlines()
+        unified=[line[3:] for line in memberships if line.startswith('0::')]
+        if len(unified)!=1 or '..' in Path(unified[0]).parts:
+            raise ValueError('Unified service cgroup unavailable')
+        root=self.cgroup_root/unified[0].lstrip('/')
+        def number(name):
+            text=(root/name).read_text().strip()
+            return None if text=='max' else int(text)
+        def counters(name):
+            return {line.split()[0]:int(line.split()[1]) for line in (root/name).read_text().splitlines()}
+        events=counters('memory.events')
+        key=(str(root),root.stat().st_ino)
+        previous=self._cgroup_previous
+        delta={}
+        if previous and previous[0]==key:
+            delta={name:max(0,value-previous[1].get(name,value)) for name,value in events.items()}
+        self._cgroup_previous=(key,events)
+        result=dict(state='AVAILABLE',scope='CURRENT_SERVICE_CGROUP_INCLUDES_CHILDREN_AND_CACHE',
+            memory_current_bytes=number('memory.current'),memory_high_bytes=number('memory.high'),
+            memory_max_bytes=number('memory.max'),memory_events=events,memory_events_delta=delta)
+        for name in ('memory.pressure','cpu.pressure','io.pressure','cpu.stat','io.stat'):
+            try: result[name.replace('.','_')]=(root/name).read_text().strip()
+            except OSError: result[name.replace('.','_')]=None
+        return result
+
     def sample(self):
         result = self._empty()
         result['sampled_at'] = self.now()
@@ -181,6 +209,12 @@ class ResourceMonitor:
             result['unavailable'].append('network')
         result['state'] = ('AVAILABLE' if not result['unavailable'] else
                            'UNAVAILABLE' if len(result['unavailable']) == (7 if self.decision_pid is not None else 6) else 'PARTIAL')
+        try:
+            result['cgroup']=self._cgroup()
+        except (OSError,ValueError,IndexError):
+            self._cgroup_previous=None
+            result['cgroup']={'state':'UNAVAILABLE'}
+        # Optional cgroup telemetry does not reclassify trading readiness.
         # Atomic replacement: request handlers only read the last complete sample.
         self._snapshot = result
 
