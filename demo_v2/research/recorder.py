@@ -155,6 +155,7 @@ class ResearchStore:
         self.db.execute('PRAGMA wal_autocheckpoint=128')
         self.db.execute('PRAGMA journal_size_limit=0')
         self.db.execute('PRAGMA max_page_count='+str((config.budget_bytes-RESERVE)//4096))
+        needs_index=not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='market_index'").fetchone()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY CHECK(version=1));
         INSERT OR IGNORE INTO schema_version VALUES(1);
@@ -166,8 +167,38 @@ class ResearchStore:
           status TEXT NOT NULL, metrics TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS gaps(run_id TEXT, at TEXT, reason TEXT, cycles INTEGER, samples INTEGER);
         CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS market_index(
+          instance_id TEXT PRIMARY KEY REFERENCES catalog(instance_id), asset TEXT NOT NULL, timeframe TEXT NOT NULL,
+          first_second INTEGER NOT NULL, last_second INTEGER NOT NULL, samples INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS research_family_time ON market_index(asset,timeframe,first_second,instance_id);
+        CREATE INDEX IF NOT EXISTS research_runs_time ON runs(started_at,id);
+        CREATE TRIGGER IF NOT EXISTS research_sample_index AFTER INSERT ON snapshots BEGIN
+          INSERT INTO market_index
+            SELECT NEW.instance_id,json_extract(metadata,'$.asset'),json_extract(metadata,'$.timeframe'),
+              NEW.second,NEW.second,1 FROM catalog WHERE instance_id=NEW.instance_id
+            ON CONFLICT(instance_id) DO UPDATE SET
+              first_second=min(first_second,excluded.first_second),
+              last_second=max(last_second,excluded.last_second),samples=samples+1;
+        END;
         UPDATE runs SET status='INTERRUPTED' WHERE stopped_at IS NULL;
         ''')
+        if needs_index:
+            if self.db.execute('SELECT count(*) FROM (SELECT 1 FROM snapshots LIMIT 10001)').fetchone()[0]>10000:
+                raise OSError('RESEARCH_INDEX_REQUIRES_OFFLINE_REVIEW')
+            # Once-only research-schema projection; never touch the financial DB.
+            deadline=time.monotonic()+1.5
+            self.db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
+            try:
+                with self.db:
+                    self.db.execute('''INSERT OR IGNORE INTO market_index
+                        SELECT c.instance_id,json_extract(c.metadata,'$.asset'),json_extract(c.metadata,'$.timeframe'),
+                        min(s.second),max(s.second),count(*) FROM catalog c JOIN snapshots s USING(instance_id)
+                        GROUP BY c.instance_id''')
+                    self.db.execute("INSERT OR REPLACE INTO control VALUES('read_index_version','1')")
+            finally:
+                self.db.set_progress_handler(None,0)
+        if self.db.execute("SELECT value FROM control WHERE key='read_index_version'").fetchone()!=('1',):
+            raise OSError('RESEARCH_INDEX_REQUIRES_OFFLINE_REVIEW')
         self.duration_remaining=config.duration_seconds
         if config.pilot:
             now=time.time()
@@ -181,6 +212,9 @@ class ResearchStore:
             self.db.commit()
             if now<first or self.duration_remaining<=0:
                 raise OSError('PILOT_WINDOW_EXHAUSTED_OR_CLOCK_BACKWARD')
+        self._saved_families=Counter()
+        self._covered_families=Counter()
+        self._saved_quality={}
         self.run_id=uuid.uuid4().hex
         self.db.execute('INSERT INTO runs VALUES(?,?,NULL,?,?)',
                         (self.run_id,datetime.now(timezone.utc).isoformat(),'RECORDING','{}'))
@@ -188,7 +222,7 @@ class ResearchStore:
 
     def __del__(self):
         # Also release ownership when initialization fails before close().
-        if hasattr(self,'db'):
+        if hasattr(self,'db') and not getattr(self,'_closed',False):
             self.db.close()
         if hasattr(self,'_lock'):
             self._lock.close()
@@ -218,6 +252,9 @@ class ResearchStore:
             raise ValueError('Research batch exceeds bounded six-market payload')
         self.guard()
         added=0
+        saved=self._saved_families.copy()
+        covered=self._covered_families.copy()
+        qualities={key:value.copy() for key,value in self._saved_quality.items()}
         with self.db:
             for metadata,second,at,up,down in rows:
                 key=metadata['instance_id']
@@ -226,12 +263,25 @@ class ResearchStore:
                 if previous and previous[0]!=encoded:
                     raise ValueError('RESEARCH_IDENTITY_CHANGED')
                 self.db.execute('INSERT OR IGNORE INTO catalog VALUES(?,?,NULL)',(key,encoded))
-                added+=self.db.execute('INSERT OR IGNORE INTO snapshots VALUES(?,?,?,?,?)',
+                inserted=self.db.execute('INSERT OR IGNORE INTO snapshots VALUES(?,?,?,?,?)',
                     (key,second,at,json.dumps(up),json.dumps(down))).rowcount
+                added+=inserted
+                family=metadata['asset']+'-'+metadata['timeframe']
+                covered[family]+=1
+                if inserted:
+                    saved[family]+=1
+                    persisted=(up,down)
+                else:
+                    existing=self.db.execute('SELECT up,down FROM snapshots WHERE instance_id=? AND second=?',(key,second)).fetchone()
+                    persisted=tuple(json.loads(value) for value in existing)
+                quality=qualities.setdefault(family,Counter())
+                for token in persisted:
+                    quality[token['state']]+=1
             for reason,cycles,samples in gaps:
                 self.db.execute('INSERT INTO gaps VALUES(?,?,?,?,?)',
                     (self.run_id,datetime.now(timezone.utc).isoformat(),reason,cycles,samples))
-            self.db.execute('UPDATE runs SET metrics=? WHERE id=?',(json.dumps(metrics),self.run_id))
+            self.db.execute('UPDATE runs SET metrics=? WHERE id=?',(json.dumps(dict(metrics,family_saved_seconds=dict(saved),family_covered_seconds=dict(covered),family_saved_quality={k:dict(v) for k,v in qualities.items()})),self.run_id))
+        self._saved_families,self._covered_families,self._saved_quality=saved,covered,qualities
         self.guard()  # includes the committed WAL before checkpoint
         self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         return added
@@ -256,10 +306,11 @@ class ResearchStore:
         try:
             with self.db:
                 self.db.execute('UPDATE runs SET stopped_at=?,status=?,metrics=? WHERE id=?',
-                    (datetime.now(timezone.utc).isoformat(),reason,json.dumps(metrics),self.run_id))
+                    (datetime.now(timezone.utc).isoformat(),reason,json.dumps(dict(metrics,family_saved_seconds=dict(self._saved_families),family_covered_seconds=dict(self._covered_families),family_saved_quality={k:dict(v) for k,v in self._saved_quality.items()})),self.run_id))
             self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         finally:
             self.db.close()
+            self._closed=True
             self._lock.close()
 
     @staticmethod
@@ -318,6 +369,7 @@ class MarketRecorder:
         self._slow_cycles=0
         self._pressure_cycles=0
         self.resource_snapshot=lambda:None
+        self.pipeline_pressure=lambda:False
         self._connections={}
         self._coverage=Counter()
         self.stop_event=threading.Event()
@@ -327,13 +379,19 @@ class MarketRecorder:
         self.last_second=None
         self.bytes_used=0
         self.warning=''
+        self.started_at=None
+        self.last_saved_at=None
+        self._family_audit={}
+        self._last_instances={}
 
     def counters(self):
-        return dict(self.metrics,quality=dict(self.quality),family_sampled_seconds=dict(self._coverage))
+        return dict(self.metrics,quality=dict(self.quality),family_sampled_seconds=dict(self._coverage),family_audit={k:dict(v) for k,v in self._family_audit.items()})
 
     def status(self):
         return dict(active=self.active,configured_enabled=self.config.enabled,mode="pilot" if self.config.pilot else "continuous",reason=self.reason,metrics=dict(self.metrics),quality=dict(self.quality),family_sampled_seconds=dict(self._coverage),
-                    queue_depth=self.queue.qsize(),bytes_used=self.bytes_used,warning=self.warning)
+                    queue_depth=self.queue.qsize(),bytes_used=self.bytes_used,warning=self.warning,
+                    started_at=self.started_at,last_saved_at=self.last_saved_at,
+                    active_families=getattr(self,'_active_families',0) if self.active else 0,budget_bytes=self.config.budget_bytes)
 
     def stop(self, reason='STOPPED'):
         if self.reason!=reason:
@@ -357,6 +415,8 @@ class MarketRecorder:
                 self.stop('QUEUE_FULL')
 
     def resource_pressure(self):
+        if self.pipeline_pressure():
+            return 'DECISION_PIPELINE_PRESSURE'
         sample=self.resource_snapshot()
         if sample is None:
             return 'CGROUP_UNAVAILABLE' if self.config.require_cgroup else ''
@@ -428,6 +488,25 @@ class MarketRecorder:
         self.last_second=second
         started=time.perf_counter()
         rows=capture(data,selected,now)
+        by_family={r[0]['asset']+'-'+r[0]['timeframe']:r for r in rows}
+        for asset in ('BTC','ETH'):
+            for frame in ('5m','15m','1h'):
+                family=asset+'-'+frame
+                audit=self._family_audit.setdefault(family,Counter())
+                row=by_family.get(family)
+                # Missed scheduler seconds have no captured eligibility evidence.
+                # Never attribute them to a current instance retroactively.
+                audit['unknown_seconds']+=missed
+                audit['eligible_seconds' if row else 'unavailable_seconds']+=1
+                if row:
+                    old=self._last_instances.get(family)
+                    if old is not None and old!=row[0]['instance_id']:
+                        audit['rollovers']+=1
+                    self._last_instances[family]=row[0]['instance_id']
+                    shard=getattr(data,'shards',{}).get(frame,data)
+                    if getattr(shard,'status','')!='CONNECTED':
+                        audit['disconnected_seconds']+=1
+        self._active_families=len(rows)
         shards=getattr(data,'shards',{'default':data})
         provider_reconnects=0
         for key,shard in shards.items():
@@ -477,6 +556,7 @@ class MarketRecorder:
                 return
             store=ResearchStore(self.config)
             self.duration_remaining=store.duration_remaining
+            self.started_at=datetime.now(timezone.utc).isoformat()
             self.started=self.monotonic()
             self.last_progress=self.io_clock()
             self.deadline=self.started
@@ -502,6 +582,8 @@ class MarketRecorder:
                     added=store.write(rows,metrics,gaps)
                     inflight=[]
                     self.metrics['written_samples']+=added
+                    if rows:
+                        self.last_saved_at=max(row[2] for row in rows)
                     self.metrics['duplicate_samples']+=len(rows)-added
                 self.last_progress=self.io_clock()
                 self.bytes_used=store.guard()

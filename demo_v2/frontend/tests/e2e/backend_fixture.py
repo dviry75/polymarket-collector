@@ -16,6 +16,8 @@ from fastapi import Depends
 
 from demo_v2.app import create_app
 from demo_v2.config import DemoConfig
+from demo_v2.research.recorder import RecorderConfig,ResearchStore,MARKER
+from dataclasses import replace
 from demo_v2.api.dependencies import require_demo_session
 from demo_v2.domain.models import MarketInstance, MarketObservation, market_definitions
 from demo_v2.domain.trading import RuleSpec, EntryAmounts, ExitReason
@@ -49,11 +51,16 @@ class FakeBrowserBooks:
 
 def main():
     with tempfile.TemporaryDirectory(prefix="demo-frontend-browser-") as folder:
-        config=DemoConfig(data_dir=Path(folder),login_username="frontend-e2e",
+        research_root=Path(folder)/'research'
+        research_root.mkdir()
+        (research_root/'.demo-market-research').write_text(MARKER)
+        research_config=RecorderConfig(root=research_root,require_volume=False,require_cgroup=False,free_floor_bytes=0)
+        config=DemoConfig(data_dir=Path(folder)/'financial',research=research_config,login_username="frontend-e2e",
             login_password_hash="sha256:"+hashlib.sha256(b"frontend-test-only").hexdigest(),
             session_secret=secrets.token_urlsafe(48),session_cookie_secure=False,public_data_enabled=False,recovery_stability_seconds=0)
         books=FakeBrowserBooks()
         app=create_app(config,providers=Providers(market_data=books))
+        app.state.runtime.recorder.resource_pressure=lambda:''  # disposable UI fixture only
         repo=app.state.repository
         repo.database.migrate()
         now=datetime.now(timezone.utc)
@@ -61,6 +68,22 @@ def main():
         market=MarketInstance("BROWSER_FAKE_ETH",definition,"BROWSER_FAKE_CONDITION","BROWSER_FAKE_UP","BROWSER_FAKE_DOWN",
             now-timedelta(minutes=1),now+timedelta(minutes=59),external_id="BROWSER_FAKE_EXTERNAL",slug="browser-fake",
             discovered_at=now,metadata_source="BROWSER_TEST_FIXTURE",verified=True)
+        store=ResearchStore(research_config)
+        research_start=int(now.timestamp())-330
+        for asset,frame in [('BTC','5m'),('ETH','1h')]:
+            key='BROWSER_RESEARCH_'+asset+'_'+frame
+            metadata=dict(instance_id=key,asset=asset,timeframe=frame,condition_id=key,
+                up_token_id=key+'_UP',down_token_id=key+'_DOWN',
+                starts_at=datetime.fromtimestamp(research_start,timezone.utc).isoformat(),
+                ends_at=now.isoformat(),schema_version=1)
+            for i in range(320):
+                if i==7:continue
+                second=research_start+i
+                up=dict(bid='0.400000000000000001',ask='0.6',bid_quantity='12.123456789012345678',ask_quantity='99.00000001',state='READY')
+                down=dict(bid='0.3',ask='0.5',bid_quantity='31',ask_quantity='55',state='STALE' if i==2 else 'READY')
+                if i==1:up.update(state='EMPTY',bid=None,ask=None)
+                store.write([(metadata,second,datetime.fromtimestamp(second,timezone.utc).isoformat(),up,down)],{},[])
+        store.close('BROWSER_FIXTURE_STOPPED',{})
         repo.upsert_instance(market,{"feesEnabled":True,"feeSchedule":{"rate":"0.07","rounding":"UNKNOWN"}})
         rule=repo.create_rule(RuleSpec(name="בדיקת מקור Backend",markets=("ETH-1h",),entry_trigger="0.74",entry_frequency=50))
         for i in range(12):

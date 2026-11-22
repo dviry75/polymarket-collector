@@ -133,3 +133,10 @@ it prevents research admission. Research health adds bounded per-family sampled
 seconds and observed/provider reconnect/recovery counters. Durable quality is
 available from the offline read-only pilot report; sampled counts are not proof
 of successful writes. No new public control or unauthenticated pipeline API.
+
+## Read-only market research — 22 November 2026
+
+Authenticated `/demo/api/v1/research/{status,markets,snapshots,chart,quality,export.csv}`
+contracts, limits and quality semantics are documented in `MARKET_RESEARCH_PAGE.md`.
+They use the separate research DB only. Local implementation is not a statement
+that research storage, deployment or a real pilot has been approved or completed.

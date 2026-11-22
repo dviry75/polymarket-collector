@@ -21,6 +21,7 @@ from .resources import ResourceMonitor
 from .decision_worker import DecisionWorkerUnavailable
 from .notifications import Notifications
 from .trade_exports import TradeExports
+from .research.api import ResearchReads, router as research_router
 
 
 def create_app(config: DemoConfig | None = None, *, providers: Providers | None = None) -> FastAPI:
@@ -38,8 +39,14 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
 
     resources=ResourceMonitor(settings.data_dir,decision_pid=lambda:runtime.owner.process.pid if runtime.owner.alive else None)
     runtime.recorder.resource_snapshot=resources.snapshot
+    # Read only cached state. This fences research, never the decision owner.
+    runtime.recorder.pipeline_pressure=lambda:(runtime.loop_lag_seconds>0.1 or any(
+        stream._queue.qsize()>0 and (stream._queue.qsize()>=256 or
+        stream.last_queue_delay>settings.decision_max_queue_delay_seconds/2)
+        for stream in runtime.streams.values()))
     notifications=Notifications(repository,registry,settings.mail,resources=resources)
     exports=TradeExports(settings)
+    research=ResearchReads(runtime.recorder)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -51,6 +58,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
             await exports.start()
             yield
         finally:
+            research.close()
             await exports.close()
             await notifications.close()
             await resources.close()
@@ -62,6 +70,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
     app.state.resources = resources
     app.state.notifications = notifications
     app.state.exports = exports
+    app.state.research = research
     app.state.config = settings
     app.state.database = database
     app.state.health = registry
@@ -73,6 +82,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
     app.state.telemetry=telemetry
     app.include_router(auth_router)
     app.include_router(router)
+    app.include_router(research_router)
 
     @app.middleware("http")
     async def no_store(request: Request, call_next):

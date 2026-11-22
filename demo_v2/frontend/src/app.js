@@ -1,3 +1,4 @@
+import {registerResearch} from './research.js';
 import {pipelineHTML} from './pipeline.js';
 import {assets,frames,durations,names,days,freshRule,validateRule,rulePayload,mapRule,mapTrade,cohortQuery,entryTimeLimit,formatDecimal,formatMoney,formatFee,compareDecimal,marketState,healthState} from './model.js';
 import {createClient,errorMessage} from './api/client.js';
@@ -32,13 +33,14 @@ let cohortController;
 const api=createClient(API_BASE,undefined,()=>expireSession());
 registerNotifications(api);
 registerTradeExports(api);
+registerResearch(api,API_BASE);
 const exitLabel=value=>({TAKE_PROFIT:'יעד רווח',STOP_LOSS:'עצירת הפסד',MARKET_RESOLUTION:'הכרעת השוק'})[value]??'—';
 function expireSession(){revision++;cohortController?.abort();api.clearSession();data=emptyData();draft=null;dirty=false;loading=false;healthMode='UNKNOWN';closeOverlay();loginError='הסשן פג. יש להתחבר מחדש.';location.hash='login';render();}
 
 function toast(msg){$('#toast').textContent=t(msg);$('#toast').style.display='block';clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('#toast').style.display='none',3500);}
 function badge(text,cls=''){return `<span class="badge ${cls}">${esc(t(text))}</span>`;}
 function nav(path){if(dirty&&route.startsWith('rule'))return confirmAction('Discard unsaved changes?','Your edits have not been saved. Leave this rule editor?',()=>{dirty=false;draft=null;location.hash=path;},'Discard changes');location.hash=path;}
-function shell(content){const current=route.startsWith('rule')?'Rules':route==='maintenance'?'Settings & maintenance':'Trades';return localize(`<div class="app"><aside class="sidebar"><a href="#trades" class="brand" data-nav="trades"><div class="logo">${icon('chart')}</div><div><div class="brand-name">Polymarket</div><div class="brand-sub">RESEARCH WORKSPACE</div></div></a><div class="environment"><span>Environment</span>${badge('DEMO','demo')}</div><nav class="nav" aria-label="Main navigation"><div class="nav-label">WORKSPACE</div><a href="#trades" data-nav="trades" class="${current==='Trades'?'active':''}">${icon('grid')}<span>Overview & trades</span></a><a href="#rules" data-nav="rules" class="${current==='Rules'?'active':''}">${icon('rules')}<span>Rules</span><span class="nav-count">${data.rulesLoaded?data.rules.length:'—'}</span></a><a href="#maintenance" data-nav="maintenance" class="${current==='Settings & maintenance'?'active':''}">${icon('settings')}<span>Maintenance</span></a></nav><div class="sidebar-bottom"><div class="research-note"><b>${icon('shield')} A space to experiment</b><p>Simulated trades.<br>No real funds at risk.</p></div><div class="sidebar-foot">${icon('clock')} Asia/Jerusalem</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><span>Workspace</span>${icon('chevron')}<strong>${current}</strong></div>${badge('DEMO','demo')}<div class="top-right"><button class="health-btn ${healthMode==='READY'?'up':healthMode==='DEGRADED'?'warn':'down'}" data-action="health"><i class="dot"></i>${healthMode}${icon('down')}</button><span class="top-divider"></span><div class="user"><span class="avatar">${esc(data.user.slice(0,2).toUpperCase())}</span><span>${esc(data.user)}</span></div><button class="icon ghost" aria-label="Logout" data-action="logout">${icon('logout')}</button></div></header><div class="content">${statusBanner()}${content}<footer class="page-footer"><span>${icon('shield')} סביבת DEMO · מסחר מדומה בלבד</span><span>All times in Asia/Jerusalem</span></footer></div></main></div>`);}
+function shell(content){const current=route.startsWith('rule')?'Rules':route==='maintenance'?'Settings & maintenance':route==='research'?'נתוני שוק':'Trades';return localize(`<div class="app"><aside class="sidebar"><a href="#trades" class="brand" data-nav="trades"><div class="logo">${icon('chart')}</div><div><div class="brand-name">Polymarket</div><div class="brand-sub">RESEARCH WORKSPACE</div></div></a><div class="environment"><span>Environment</span>${badge('DEMO','demo')}</div><nav class="nav" aria-label="Main navigation"><div class="nav-label">WORKSPACE</div><a href="#trades" data-nav="trades" class="${current==='Trades'?'active':''}">${icon('grid')}<span>Overview & trades</span></a><a href="#rules" data-nav="rules" class="${current==='Rules'?'active':''}">${icon('rules')}<span>Rules</span><span class="nav-count">${data.rulesLoaded?data.rules.length:'—'}</span></a><a href="#maintenance" data-nav="maintenance" class="${current==='Settings & maintenance'?'active':''}">${icon('settings')}<span>Maintenance</span></a><div class="nav-label">מחקר</div><a href="#research" data-nav="research" class="${route==='research'?'active':''}">${icon('chart')}<span>נתוני שוק</span></a></nav><div class="sidebar-bottom"><div class="research-note"><b>${icon('shield')} A space to experiment</b><p>Simulated trades.<br>No real funds at risk.</p></div><div class="sidebar-foot">${icon('clock')} Asia/Jerusalem</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><span>Workspace</span>${icon('chevron')}<strong>${current}</strong></div>${badge('DEMO','demo')}<div class="top-right"><button class="health-btn ${healthMode==='READY'?'up':healthMode==='DEGRADED'?'warn':'down'}" data-action="health"><i class="dot"></i>${healthMode}${icon('down')}</button><span class="top-divider"></span><div class="user"><span class="avatar">${esc(data.user.slice(0,2).toUpperCase())}</span><span>${esc(data.user)}</span></div><button class="icon ghost" aria-label="Logout" data-action="logout">${icon('logout')}</button></div></header><div class="content"><div data-status-slot>${statusBanner()}</div>${content}<footer class="page-footer"><span>${icon('shield')} סביבת DEMO · מסחר מדומה בלבד</span><span>${route==='research'?'זמני המחקר לפי בחירת התצוגה · סינון ב־UTC':'All times in Asia/Jerusalem'}</span></footer></div></main></div>`);}
 
 function render(){
   route=location.hash.slice(1)||'trades';
@@ -46,7 +48,13 @@ function render(){
   if(!data.user||route==='login'){$('#app').innerHTML=localize(login());return;}
   if(route==='rule/new'&&!draft){draft=freshRule();editing=false;}
   if(route.startsWith('rule/edit/')&&!draft){const found=data.rules.find(r=>r.id===route.split('/')[2]);if(found){draft=structuredClone(found);editing=true;}}
-  const content=route==='rules'?rulesView():route==='maintenance'?maintenance():route.startsWith('rule/')?(draft?ruleForm():empty('הכלל אינו זמין',loading?'טוען את רשימת הכללים…':'יש לרענן את הנתונים ולנסות שוב.','רענון','refresh')):dashboard();
+  if(route==='research'&&$('demo-market-research')){
+    const status=$('.health-btn');
+    if(status){status.className='health-btn '+(healthMode==='READY'?'up':healthMode==='DEGRADED'?'warn':'down');status.innerHTML='<i class="dot"></i>'+esc(t(healthMode))+icon('down');}
+    const banner=$('[data-status-slot]');if(banner)banner.innerHTML=localize(statusBanner());
+    return;
+  }
+  const content=route==='research'?'<demo-market-research></demo-market-research>':route==='rules'?rulesView():route==='maintenance'?maintenance():route.startsWith('rule/')?(draft?ruleForm():empty('הכלל אינו זמין',loading?'טוען את רשימת הכללים…':'יש לרענן את הנתונים ולנסות שוב.','רענון','refresh')):dashboard();
   // Preserve the independent notification form while refreshing the shell.
   const notificationPanel=$('demo-notifications');
   $('#app').innerHTML=shell(content);
@@ -130,7 +138,7 @@ async function refresh({clear=false,quiet=false}={}){
   let query;
   try{query=cohortQuery(f);}catch(error){data.errors.trades=error;loading=false;render();return;}
   const fullJobs={rules:()=>api.rules(),markets:()=>api.markets(),health:()=>api.health(),trades:()=>api.trades({...query,limit:String(pageSize),offset:String((page-1)*pageSize)},signal),kpi:()=>api.kpi(query,signal)};
-  const jobs=quiet&&route!=='trades'?{markets:fullJobs.markets,health:fullJobs.health}:fullJobs;
+  const jobs=route==='research'?{health:fullJobs.health}:quiet&&route!=='trades'?{markets:fullJobs.markets,health:fullJobs.health}:fullJobs;
   const results=await Promise.allSettled(Object.values(jobs).map(fn=>fn()));
   if(current!==revision||!data.user)return;
   for(const [i,key] of Object.keys(jobs).entries()){
