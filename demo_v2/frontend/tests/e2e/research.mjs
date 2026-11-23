@@ -8,6 +8,33 @@ export async function checkResearch(page,mobile=false){
  await expect(root.locator('h1')).toHaveText('נתוני שוק');
  await expect(root.locator('[data-research=instance]')).toHaveValue('BROWSER_RESEARCH_BTC_5m');
  await expect(root.locator('[data-research=asset]')).toBeEnabled();
+ const recipients=['danielhershkovitz8@gmail.com','str.shmuel@gmail.com','dvir@dvirtechnologies.com'];
+ let researchSends=[];
+ await page.route('**/research/mail-exports',async route=>{
+   if(route.request().method()==='POST'){
+     const body=route.request().postDataJSON();researchSends.push(body);
+     await route.fulfill({status:202,json:{id:'fake-research-job',status:'SENT',row_count:319,recipient:body.recipient,kind:'research'}});
+   }else await route.fulfill({json:{recipients,transport_enabled:true,jobs:[]}});
+ });
+ await root.locator('[data-action=export-research]').click();
+ const dialog=page.getByRole('dialog');
+ await expect(dialog).toContainText('ייצוא נתוני מחקר ל־Excel במייל');
+ await expect(dialog.locator('[name=export-recipient]')).toHaveCount(3);
+ expect(await dialog.locator('[name=export-recipient]').evaluateAll(nodes=>nodes.map(n=>n.value))).toEqual(recipients);
+ await expect(dialog.locator('button[type=submit]')).toBeDisabled();
+ expect(researchSends).toHaveLength(0);
+ await dialog.locator('[value="dvir@dvirtechnologies.com"]').check();
+ expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBeTruthy();
+ await page.screenshot({path:'test-results/research-export-'+(mobile?'mobile':'desktop')+'.png',fullPage:true});
+ await dialog.locator('button[type=submit]').click();
+ await expect(dialog.locator('[data-export-job-status]')).toContainText('שרת הדואר');
+ expect(researchSends).toHaveLength(1);
+ expect(researchSends[0].filters.instance).toBe('BROWSER_RESEARCH_BTC_5m');
+ expect(typeof researchSends[0].filters.start).toBe('number');
+ expect(researchSends[0].filters).not.toHaveProperty('cursor');
+ await dialog.getByRole('button',{name:'סגירה',exact:true}).click();
+ await page.unroute('**/research/mail-exports');
+
  await expect(root.locator('[data-research-status]')).toContainText('כבוי');
  await expect(root.locator('[data-research-status]')).toContainText('638');
  await expect(root.locator('[data-research-action=next]')).toBeEnabled();

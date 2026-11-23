@@ -184,3 +184,24 @@ async def export(request:Request,instance:str=Query(max_length=160),start:int=Qu
     return StreamingResponse(stream(),media_type='text/csv; charset=utf-8',headers={
         'Content-Disposition':'attachment; filename="demo-market-research.csv"','X-Content-Type-Options':'nosniff',
         'X-Research-Range':str(start)+'-'+str(end),'X-Accel-Buffering':'no'})
+
+
+from pydantic import UUID4
+from ..domain.trading import FrozenModel
+from .mail_export import ResearchExportFilter
+
+class ResearchMailRequest(FrozenModel):
+    recipient: str
+    filters: ResearchExportFilter
+    request_id: UUID4
+
+
+@router.get('/mail-exports')
+def mail_exports(request:Request):
+    return request.app.state.exports.view()
+
+
+@router.post('/mail-exports',status_code=202)
+def queue_mail_export(body:ResearchMailRequest,request:Request,principal=Depends(require_demo_session)):
+    return request.app.state.exports.enqueue(body.recipient,body.filters.model_dump(),body.request_id,
+        principal.subject,kind='research')

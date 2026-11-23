@@ -140,3 +140,9 @@ Authenticated `/demo/api/v1/research/{status,markets,snapshots,chart,quality,exp
 contracts, limits and quality semantics are documented in `MARKET_RESEARCH_PAGE.md`.
 They use the separate research DB only. Local implementation is not a statement
 that research storage, deployment or a real pilot has been approved or completed.
+
+Research email export: authenticated GET/CSRF POST `/research/mail-exports`,
+shared with the existing single manual-export queue and its three recipients.
+POST filters `{instance,start,end}` export all saved paired snapshots in one
+instance and <=24h inclusive range. See `RESEARCH_MAIL_EXPORT.md` for safety,
+limits, precise price units and SMTP acceptance semantics.

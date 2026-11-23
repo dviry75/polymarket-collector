@@ -46,6 +46,7 @@ def create_app(config: DemoConfig | None = None, *, providers: Providers | None 
         for stream in runtime.streams.values()))
     notifications=Notifications(repository,registry,settings.mail,resources=resources)
     exports=TradeExports(settings)
+    exports.research_pressure=runtime.recorder.resource_pressure
     research=ResearchReads(runtime.recorder)
 
     @asynccontextmanager

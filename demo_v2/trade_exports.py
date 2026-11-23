@@ -30,7 +30,7 @@ RECIPIENTS = ('danielhershkovitz8@gmail.com','str.shmuel@gmail.com','dvir@dvirte
 ACTIVE = {'QUEUED','BUILDING','SENDING'}
 MAX_JOBS = 100
 MAX_WALL_SECONDS = 240
-PUBLIC_FIELDS = {'id','recipient','filters','status','created_at','completed_at','error','row_count','file_bytes','snapshot_at'}
+PUBLIC_FIELDS = {'id','recipient','filters','status','created_at','completed_at','error','row_count','file_bytes','snapshot_at','kind'}
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,7 @@ class ExportConfig:
     data_dir: Path
     db_path: Path
     mail: object
+    research: object = None
 
 
 def now():return datetime.now(timezone.utc).isoformat()
@@ -81,12 +82,21 @@ def run_job(config,directory,job_id,*,transport=None):
         if job['status']!='QUEUED':return
         job.update(status='BUILDING')
         job=dict(job)
-    path=directory/('demo-trades-'+job_id+'.xlsx')
+    research=job.get('kind')=='research'
+    path=None;created=False
     status='FAILED';error='EXPORT_FAILED';details={}
     try:
         if job['recipient'] not in RECIPIENTS or not config.mail.enabled:raise ValueError('Mail unavailable')
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600);os.close(fd)
-        details=build_workbook(config,job['filters'],path)
+        if research:
+            from .research.mail_export import export_path, build_research_workbook
+            path=export_path(config.research,job_id)
+        else:
+            path=directory/('demo-trades-'+job_id+'.xlsx')
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600);os.close(fd);created=True
+        details=build_research_workbook(config.research,job['filters'],path) if research else build_workbook(config,job['filters'],path)
+        if research:
+            from .research.mail_export import memory_guard
+            memory_guard(config.research,reserve=16*1024*1024+4*details['file_bytes'])()
         transition(directory,job_id,'SENDING',**details)
         status='UNKNOWN';error='SMTP_RESULT_UNCERTAIN'
         item={'id':'demo-export-'+job_id,'recipient':job['recipient'],
@@ -95,6 +105,9 @@ def run_job(config,directory,job_id,*,transport=None):
                 'הסיכום והעסקאות הופקו מאותה תמונת נתונים, בעת ההפקה.\n'
                 'זמן תמונת הנתונים (UTC): '+details['snapshot_at']+'\n'
                 'פרטי הסינון נמצאים בגיליון הסיכום. כל הזמנים המוצגים בגיליונות לפי שעון ישראל.'}
+        if research:
+            item.update(subject='ייצוא נתוני מחקר שוק — '+str(details['row_count'])+' צילומים',
+                body='מצורף Excel של צילומי השוק השמורים לפי המופע וטווח הזמן שנבחרו. המחירים ביחידות 0–1; אין השלמת נתונים חסרים. פרטי הסינון בגיליון הסיכום.')
         (transport or config.mail.send)(item,attachment=path)
         status,error='SENT',''
     except ExportLimit as exc:
@@ -105,7 +118,11 @@ def run_job(config,directory,job_id,*,transport=None):
         # No raw SMTP errors, DB contents, credentials or mail bodies in logs/API.
         pass
     finally:
-        with suppress(FileNotFoundError):path.unlink()
+        if path is not None and created:
+            if research:
+                with suppress(Exception):export_path(config.research,job_id).unlink()
+            else:
+                with suppress(OSError):path.unlink()
         transition(directory,job_id,status,error=error,**details)
 
 
@@ -119,7 +136,8 @@ def _child(config,directory,job_id,transport=None):
 class TradeExports:
     def __init__(self,config):
         self.config=config
-        self.worker_config=ExportConfig(config.data_dir,config.db_path,config.mail)
+        self.worker_config=ExportConfig(config.data_dir,config.db_path,config.mail,config.research)
+        self.research_pressure=lambda:False
         self.directory=config.data_dir/'trade-exports'
         self.process=None;self.active_id=None;self.started_at=0
         self.task=None
@@ -131,17 +149,24 @@ class TradeExports:
         return {'recipients':list(RECIPIENTS),'transport_enabled':self.config.mail.enabled,
             'jobs':recent,'timezone':'Asia/Jerusalem'}
 
-    def enqueue(self,recipient,filters,request_id,subject):
-        filters=TradeFilter.model_validate(filters).model_dump(mode='json',exclude_none=True)
+    def enqueue(self,recipient,filters,request_id,subject,*,kind='trades'):
+        if kind=='research':
+            from .research.mail_export import ResearchExportFilter
+            filters=ResearchExportFilter.model_validate(filters).model_dump(mode='json')
+        elif kind=='trades':
+            filters=TradeFilter.model_validate(filters).model_dump(mode='json',exclude_none=True)
+        else:raise ValueError('Invalid export kind')
         if recipient not in RECIPIENTS:raise HTTPException(422,detail={'code':'DEMO_EXPORT_RECIPIENT_INVALID'})
         if UUID(str(request_id)).version!=4:raise ValueError('Invalid request id')
         key=hashlib.sha256((subject+'\0'+str(request_id)).encode()).hexdigest()
         with locked(self.directory) as jobs:
             existing=next((j for j in jobs if j['request_key']==key),None)
             if existing:
-                if existing['recipient']!=recipient or existing['filters']!=filters:
+                if existing['recipient']!=recipient or existing['filters']!=filters or existing.get('kind','trades')!=kind:
                     raise HTTPException(409,detail={'code':'DEMO_EXPORT_REQUEST_CONFLICT'})
                 return {k:v for k,v in existing.items() if k in PUBLIC_FIELDS}
+            if kind=='research':
+                self.check_research()
             if not self.config.mail.enabled:raise HTTPException(503,detail={'code':'DEMO_EXPORT_MAIL_DISABLED'})
             if any(j['status'] in ACTIVE for j in jobs):raise HTTPException(429,detail={'code':'DEMO_EXPORT_BUSY'})
             if jobs and (datetime.now(timezone.utc)-datetime.fromisoformat(jobs[-1]['created_at'])).total_seconds()<60:
@@ -150,9 +175,23 @@ class TradeExports:
                 raise HTTPException(503,detail={'code':'DEMO_EXPORT_DISK_LOW'})
             job={'id':uuid4().hex,'request_key':key,'recipient':recipient,'filters':filters,
                 'status':'QUEUED','created_at':now(),'error':''}
+            if kind=='research':job['kind']=kind
             jobs.append(job)
             while len(jobs)>MAX_JOBS:jobs.pop(0)  # Operational receipts only; never trade history.
             return {k:v for k,v in job.items() if k in PUBLIC_FIELDS}
+
+    def check_research(self):
+        from .research.mail_export import check_available
+        if self.research_pressure():raise HTTPException(503,detail={'code':'RESEARCH_RESOURCE_PRESSURE'})
+        try:check_available(self.config.research)
+        except Exception:raise HTTPException(503,detail={'code':'RESEARCH_EXPORT_UNAVAILABLE'}) from None
+
+    def cleanup(self,job):
+        if not re.fullmatch('[a-f0-9]{32}',job['id']):return
+        if job.get('kind')=='research':
+            from .research.mail_export import export_path
+            with suppress(Exception):export_path(self.config.research,job['id']).unlink(missing_ok=True)
+        else:(self.directory/('demo-trades-'+job['id']+'.xlsx')).unlink(missing_ok=True)
 
     def recover(self):
         with locked(self.directory) as jobs:
@@ -160,8 +199,7 @@ class TradeExports:
                 if job['status'] in ('BUILDING','SENDING'):
                     job.update(status='UNKNOWN' if job['status']=='SENDING' else 'FAILED',
                         error='WORKER_INTERRUPTED',completed_at=now())
-                if re.fullmatch('[a-f0-9]{32}',job['id']):
-                    (self.directory/('demo-trades-'+job['id']+'.xlsx')).unlink(missing_ok=True)
+                self.cleanup(job)
 
     def tick(self):
         if self.process:
@@ -173,11 +211,16 @@ class TradeExports:
                 if job['status'] in ACTIVE:
                     job.update(status='UNKNOWN' if job['status']=='SENDING' else 'FAILED',
                         error='WORKER_INTERRUPTED',completed_at=now())
-            (self.directory/('demo-trades-'+self.active_id+'.xlsx')).unlink(missing_ok=True)
+            self.cleanup(job)
             self.process.close();self.process=None;self.active_id=None
         with locked(self.directory,write=False) as jobs:
             pending=next((dict(j) for j in jobs if j['status']=='QUEUED'),None)
         if pending:
+            if pending.get('kind')=='research':
+                try:self.check_research()
+                except Exception:
+                    transition(self.directory,pending['id'],'FAILED',error='RESEARCH_EXPORT_UNAVAILABLE')
+                    return
             self.active_id=pending['id'];self.started_at=time.monotonic()
             self.process=multiprocessing.get_context('spawn').Process(target=_child,
                 args=(self.worker_config,self.directory,self.active_id),name='demo-trade-export')

@@ -187,6 +187,14 @@ document.addEventListener('click',async e=>{
   if(el.dataset.removeWindow!==undefined){draft.windows.splice(Number(el.dataset.removeWindow),1);rerenderForm();return;}
   if(el.dataset.removeCondition!==undefined){draft.conditions.splice(Number(el.dataset.removeCondition),1);rerenderForm();return;}
   const action=el.dataset.action;if(!action)return;
+  if(action==='export-research'){
+    const research=document.querySelector('demo-market-research');
+    if(!research?.instance||research.end-research.start>86400)return;
+    const filters={instance:research.instance,start:research.start,end:research.end};
+    openOverlay(drawerHead('ייצוא נתוני מחקר ל־Excel במייל').replace('aria-label="Close details"','aria-label="סגירת חלון הייצוא"')+'<demo-trade-export></demo-trade-export>',true);
+    $('#overlay .modal').classList.add('trade-export-modal');
+    document.querySelector('demo-trade-export').configure(filters,0,'research');return;
+  }
   if(action==='export-trades'){
     const filters=cohortQuery(f),count=data.total;
     openOverlay(drawerHead('ייצוא עסקאות ל־Excel במייל').replace('aria-label="Close details"','aria-label="סגירת חלון הייצוא"')+'<demo-trade-export></demo-trade-export>',true);

@@ -22,3 +22,15 @@ test('export filter preview escapes values and gives explicit empty-cohort scope
  assert(!html.includes('<img'));assert(html.includes('&lt;img'));assert(html.includes('30'));assert(!html.includes('PERCENT'));
  assert(exportStatuses.SENT.includes('שרת הדואר'));assert(exportStatuses.UNKNOWN.includes('לא תתבצע שליחה חוזרת'));
 });
+
+test('research email shares CSRF/idempotency and keeps numeric range without pagination',async()=>{
+ const calls=[];const client=createClient('/demo/api/v1',async(url,options)=>{
+  calls.push({url,options});return new Response(JSON.stringify(url.endsWith('/auth/current')?{user:'test',csrf_token:'fake'}:{}),{status:200,headers:{'Content-Type':'application/json'}});
+ });
+ await client.current();await client.researchExports();
+ const filters={instance:'BTC_TEST',start:1700000000,end:1700003600};
+ await client.exportResearch('dvir@dvirtechnologies.com',filters,'fake-id');
+ const call=calls.at(-1);assert.equal(call.url,'/demo/api/v1/research/mail-exports');
+ assert.equal(call.options.headers.get('X-Demo-CSRF'),'fake');
+ assert.deepEqual(JSON.parse(call.options.body),{recipient:'dvir@dvirtechnologies.com',filters,request_id:'fake-id'});
+});
