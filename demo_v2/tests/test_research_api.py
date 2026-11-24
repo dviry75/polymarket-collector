@@ -168,6 +168,7 @@ def test_run_family_eligibility_rollover_and_no_false_coverage(config,market):
 
 
 def test_concurrent_writer_and_reader_with_bounded_memory(config,market):
+    config=__import__("dataclasses").replace(config,pilot=False) # explicit continuous storage fixture
     market,start=seed(config,market,count=100,skip=())
     errors=[];done=threading.Event()
     def writer():
@@ -212,6 +213,7 @@ def test_large_range_indexed_caps_and_cursor_boundaries(config,market):
 
 
 def test_catalog_rollover_time_cursor(config,market):
+    config=__import__("dataclasses").replace(config,pilot=False) # explicit continuous storage fixture
     market,start=seed(config,market,count=2,skip=())
     next_market=replace(market,instance_id='next-instance',starts_at=market.ends_at,ends_at=market.ends_at+timedelta(hours=1))
     store=ResearchStore(config)
@@ -254,6 +256,7 @@ def test_csv_multiple_chunks_exactly_once_and_export_throttle(config,market,tmp_
 
 
 def test_legacy_writer_insert_keeps_index_and_duplicate_coverage(config,market):
+    config=__import__("dataclasses").replace(config,pilot=False) # explicit continuous storage fixture
     market,start=seed(config,market,count=1,skip=())
     store=ResearchStore(config)
     at=datetime.fromtimestamp(start,timezone.utc)
@@ -291,6 +294,6 @@ def test_pipeline_pressure_rejects_only_research(tmp_path):
     app=app_for(tmp_path)
     before=app.state.runtime.database_ok
     app.state.runtime.loop_lag_seconds=.2
-    assert app.state.runtime.recorder.resource_pressure()=='DECISION_PIPELINE_PRESSURE'
+    assert app.state.runtime.recorder.resource_pressure()=='EVENT_LOOP_LAG'
     assert app.state.runtime.database_ok==before
     app.state.research.close()

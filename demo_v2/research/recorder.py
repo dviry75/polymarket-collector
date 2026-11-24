@@ -21,6 +21,8 @@ from .storage import StorageFence, VolumeIdentity
 RESERVE = 8 * 1024 * 1024
 APPLICATION_ID = 1146245715
 MARKER = "DEMO_OBSERVED_MARKET_RESEARCH_V1\n"
+# Root-controlled stop latch. Only research observes it; app/trading stay alive.
+STOP_FILE = Path("/run/polymarket-demo-research.stop")
 
 
 @dataclass(frozen=True)
@@ -212,6 +214,11 @@ class ResearchStore:
             self.db.commit()
             if now<first or self.duration_remaining<=0:
                 raise OSError('PILOT_WINDOW_EXHAUSTED_OR_CLOCK_BACKWARD')
+        if config.pilot and self.db.execute('SELECT 1 FROM runs LIMIT 1').fetchone():
+            self.db.close()
+            self._closed=True
+            self._lock.close()
+            raise OSError('PILOT_REARM_REQUIRED')
         self._saved_families=Counter()
         self._covered_families=Counter()
         self._saved_quality={}
@@ -415,8 +422,11 @@ class MarketRecorder:
                 self.stop('QUEUE_FULL')
 
     def resource_pressure(self):
-        if self.pipeline_pressure():
-            return 'DECISION_PIPELINE_PRESSURE'
+        if STOP_FILE.exists() or STOP_FILE.is_symlink():
+            return 'OPERATOR_STOP'
+        pipeline = self.pipeline_pressure()
+        if pipeline:
+            return pipeline if isinstance(pipeline,str) else 'DECISION_PIPELINE_PRESSURE'
         sample=self.resource_snapshot()
         if sample is None:
             return 'CGROUP_UNAVAILABLE' if self.config.require_cgroup else ''
@@ -461,13 +471,19 @@ class MarketRecorder:
             self.stop('WRITER_STALLED')
             return
         pressure=self.resource_pressure()
-        if pressure in {'CGROUP_HEADROOM','CGROUP_MEMORY_EVENT'}:
+        if pressure in {'CGROUP_HEADROOM','CGROUP_MEMORY_EVENT','OPERATOR_STOP'}:
             self.gap('RESOURCE_PRESSURE',1,len(targets(instances,self.clock())))
             self.stop('RESOURCE_PRESSURE:'+pressure)
             return
         self._pressure_cycles=self._pressure_cycles+1 if pressure else 0
         if self._pressure_cycles>=3:
             self.stop('RESOURCE_PRESSURE:'+pressure)
+            return
+        if pressure in {'DECISION_QUEUE_DEPTH','DECISION_QUEUE_AGE'}:
+            # Yield the entire cycle to real pending decision work. Do not copy
+            # books, enqueue a disk batch or catch up these seconds later.
+            self.gap(pressure,1,len(targets(instances,self.clock())))
+            self.deadline=max(self.deadline+1,now_mono+1)
             return
         selected=targets(instances,self.clock())
         missed=max(0,int(now_mono-self.deadline))

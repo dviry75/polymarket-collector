@@ -94,6 +94,7 @@ def test_stale_depth_not_refreshed_by_advertised_quote(market):
 
 
 def test_catalog_rollover_midnight_restart_duplicates_and_backup(config,market):
+    config=replace(config,pilot=False) # continuous recovery; pilots require explicit rearm
     midnight=datetime(2026,11,22,tzinfo=timezone.utc)
     market=replace(market,starts_at=midnight-timedelta(minutes=30),ends_at=midnight+timedelta(minutes=30))
     socket=ws(market,midnight)

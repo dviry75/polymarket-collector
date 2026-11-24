@@ -108,3 +108,25 @@ SSD, approval-required image/mapping/resize plan and checks against fallback.
 Production now requires a pinned dedicated ext4 guest mount and real cgroup
 admission. These additions reuse this recorder; no new feeds or resolutions.
 No infrastructure or pilot has been activated by the preparation task.
+
+
+## Current backlog admission correction — 2026-11-24
+
+Research reads/sampling now inspect current `DecisionStream._published_at`
+(count >=256 or oldest queued age >half the unchanged decision deadline),
+owner liveness and event-loop lag >100ms. They do not infer work from the retired
+FIFO's None wakeup sentinel or historical `last_queue_delay`. Decision FIFO,
+sequence/freshness fences and displayed incident counters are unchanged.
+A real backlog skips the entire capture/write-offer cycle without backfill;
+three consecutive pressure cycles still stop research. Other native memory,
+cgroup, CPU, stale telemetry, disk/fallback/budget/write-stall guards are retained.
+
+The root-controlled latch `/run/polymarket-demo-research.stop` stops research only
+at its next cycle and prevents start while present. It requires no app restart.
+Do not remove it automatically after any safety stop. An already-used pilot DB
+refuses a new writer with PILOT_REARM_REQUIRED, including after an app/process
+restart. Existing data is retained. This supersedes the earlier pilot restart
+behavior above; continuous storage recovery tests remain distinct. No production
+CONTINUOUS activation is authorized. Operator activation must also reset ENABLED
+on disk to false after the current process has consumed the approved setting,
+so a later app restart cannot silently re-enable research.
