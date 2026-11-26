@@ -7,7 +7,7 @@ refresh never blocks a decision or selects observations via telemetry sampling.
 from datetime import datetime, timezone
 
 from .domain.eligibility import entry_eligible
-from .domain.trading import ExitReason, LiquidityRole, decimal
+from .domain.trading import ExitReason, LiquidityRole, decimal, stop_loss_ready
 from .domain.fees import FlatFeePolicy, DEFAULT_FLAT_FEE, VIRTUAL_EXECUTION
 from .persistence.repository import dump, identifier, text, utc
 from .providers.book_primitives import exact_trigger
@@ -83,7 +83,7 @@ class DemoEngine:
                 "execution":{"model":VIRTUAL_EXECUTION,"liquidity_role":LiquidityRole.TAKER.value,
                              "fee_application":"ONCE_PER_VIRTUAL_EXECUTION"}}
             # Exits are independent of current rule enablement, schedules and entry health.
-            for row in conn.execute("SELECT * FROM demo_v2_positions WHERE status='OPEN' AND instance_id=? AND token_id=?",
+            for row in conn.execute("SELECT p.*,COALESCE(json_extract(v.snapshot_json,'$.stop_loss_delay_enabled'),0) AS stop_loss_delay_enabled FROM demo_v2_positions p JOIN demo_v2_rule_versions v ON v.id=p.rule_version_id WHERE p.status='OPEN' AND p.instance_id=? AND p.token_id=?",
                                     (instance.instance_id,obs.token_id)).fetchall():
                 bid = obs.best_bid
                 if obs.observed_at < datetime.fromisoformat(row["entry_at"]):
@@ -91,7 +91,7 @@ class DemoEngine:
                 reason = None
                 if bid is not None and row["tp_text"] is not None and bid >= decimal(row["tp_text"]):
                     reason = ExitReason.TAKE_PROFIT
-                elif bid is not None and row["sl_text"] is not None and bid <= decimal(row["sl_text"]):
+                elif bid is not None and row["sl_text"] is not None and bid <= decimal(row["sl_text"]) and stop_loss_ready(row, obs.observed_at):
                     reason = ExitReason.STOP_LOSS
                 if reason:
                     # TP is an immediate observed-bid sale, just like SL. It is

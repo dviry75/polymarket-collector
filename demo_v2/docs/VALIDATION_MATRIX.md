@@ -27,3 +27,10 @@ KPI: positive/negative based on closed net P&L; break-even excluded; filters ali
 Health: socket open but stale data != READY; missing exact exchange fee data does not block entries; invalid flat configuration fails startup; stale required underlying blocks affected entries; reconnect/re-subscribe; return READY only when healthy; no backfill.
 
 Isolation: separate DEMO DB/config/service; no path to real adapter write methods; tests never source prod trading env; reset cannot affect LIVE.
+
+SL delay: opt-in false default; enabled requires SL. Before30s no SL; exactly30s
+fresh bid can close at observed price. Early dip then recovery does not close.
+TP/resolution remain immediate. Independent concurrent entry timers, immutable
+entry versions after edits/disable, restart from persisted entry time, stale
+quotes rejected and legacy versions immediate. Both direct/cached engines and
+desktop/mobile create/edit persistence must pass.

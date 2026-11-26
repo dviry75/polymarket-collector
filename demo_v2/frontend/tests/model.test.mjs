@@ -90,3 +90,15 @@ test('elapsed entry filter follows market duration and is part of the shared tra
   assert.equal(cohortQuery({entryEnd:''}).entry_elapsed_max_seconds,undefined);
   assert.equal(cohortQuery({}).entry_elapsed_min_seconds,undefined);
 });
+
+test('stop loss delay is opt-in and survives edit/duplicate payloads',()=>{
+  const r={...freshRule(),name:'delay',slOn:true,slDelayOn:true};
+  const p=rulePayload(r);
+  assert.equal(p.stop_loss_delay_enabled,true);
+  const mapped=mapRule({id:'test',spec:p});
+  assert.equal(mapped.slDelayOn,true);
+  assert.equal(rulePayload(mapped).stop_loss_delay_enabled,true);
+  assert.equal(rulePayload({...r,slOn:false}).stop_loss_delay_enabled,false);
+  const legacy={...p};delete legacy.stop_loss_delay_enabled;
+  assert.equal(mapRule({id:'old',spec:legacy}).slDelayOn,false);
+});

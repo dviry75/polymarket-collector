@@ -16,7 +16,7 @@ from .config import DemoConfig
 from .fences import AtomicFenceSlots
 from .engine import DemoEngine
 from .domain.eligibility import entry_eligible
-from .domain.trading import decimal
+from .domain.trading import decimal, stop_loss_ready
 from .persistence.database import DemoDatabase
 from .persistence.repository import DemoRepository
 from .providers.book_primitives import exact_trigger
@@ -69,6 +69,12 @@ class CachedEngine(DemoEngine):
         self.open_positions = self.repository.positions(status="OPEN")
         with self.repository.database.connect() as conn:
             self.counts = {(r["rule_id"],r["instance_id"]):r["count"] for r in conn.execute("SELECT * FROM demo_v2_entry_counts")}
+            delays = {r["id"]:r["delay"] for r in conn.execute("""SELECT DISTINCT v.id,
+                COALESCE(json_extract(v.snapshot_json,'$.stop_loss_delay_enabled'),0) AS delay
+                FROM demo_v2_rule_versions v JOIN demo_v2_positions p ON p.rule_version_id=v.id
+                WHERE p.status='OPEN'""")}
+        for position in self.open_positions:
+            position["stop_loss_delay_enabled"] = delays[position["rule_version_id"]]
 
     def _eligible(self, rule, obs, instance, reference, now):
         spec=rule["spec"]
@@ -116,7 +122,7 @@ class CachedEngine(DemoEngine):
             action=action or any(p["instance_id"]==obs.instance_id and p["token_id"]==obs.token_id
                 and obs.observed_at>=datetime.fromisoformat(p["entry_at"])
                 and ((p["tp_text"] is not None and obs.best_bid>=decimal(p["tp_text"]))
-                    or (p["sl_text"] is not None and obs.best_bid<=decimal(p["sl_text"]))) for p in self.open_positions)
+                    or (p["sl_text"] is not None and obs.best_bid<=decimal(p["sl_text"]) and stop_loss_ready(p,obs.observed_at))) for p in self.open_positions)
         effects=[]
         if action:
             commit_start=time.monotonic()

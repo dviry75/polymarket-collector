@@ -9,3 +9,8 @@ html{color-scheme:light}body{font-family:'Segoe UI',Arial,sans-serif;font-size:1
 @media(max-width:900px){.sidebar{width:67px}.main{margin-left:0;margin-right:67px;width:calc(100% - 67px)}.brand{padding:0}.form-layout{grid-template-columns:1fr}.form-summary{grid-row:1}.top-right{gap:8px}}
 @media(max-width:600px){.sidebar{width:100%;position:static;border-left:0}.main{margin:0;width:100%}.brand{padding:0 12px}.brand-name{font-size:14px}.brand-sub{font-size:9px}.content{padding:21px 13px 15px}.topbar{padding:0 13px;height:53px}.top-right{gap:5px}.page-head{gap:10px}h1{font-size:25px}.subtitle{font-size:12px}.market{padding:12px}.market-top>small{display:block}.stats-grid{grid-template-columns:repeat(2,1fr)}.stat-card{padding:14px}.stat-value{font-size:28px}.stat-hint{font-size:10px}.filter select{max-width:none}.form-section{padding:17px}.market-check{padding:5px 8px}.form-footer{padding:12px}.form-footer small{font-size:10px}.drawer{padding:20px}.page-footer{font-size:9px}.banner button{margin-right:auto}.topbar .badge.demo{font-size:10px}.login-brand{right:20px;left:auto}}
 svg[data-icon=chevron],svg[data-icon=arrow]{transform:scaleX(-1)}
+
+.stop-loss-delay{margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.stop-loss-delay .exit-box-head{gap:12px;align-items:center}
+.stop-loss-delay small{display:block;line-height:1.6;margin-top:8px}
+.stop-loss-delay .toggle{flex-shrink:0}

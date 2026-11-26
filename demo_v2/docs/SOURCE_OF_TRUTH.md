@@ -89,3 +89,17 @@ Both explicit reset operations remove deleted-trade mappings but retain the
 high-water mark, so deleted numbers are not reused. Numbers are not guaranteed
 to remain gap-free after deletion. Metadata-only backfill does not change
 financial rows, UUIDs, ledgers, balances, timestamps or historical charges.
+
+## Optional 30-second stop-loss delay — 26 November 2026
+
+Explicit user-requested DEMO feature: each rule may enable
+`stop_loss_delay_enabled` (strict boolean, default false), only alongside SL.
+When enabled, skip SL observations strictly before persisted `entry_at + 30s`.
+At exactly 30s and later, the next fresh eligible bid may close at its actual
+observed price. A dip during the delay is never latched or replayed. TP and
+official resolution remain immediate. Use each position's immutable entry-rule
+version and entry timestamp across edits, disable/archive, concurrent trades and
+restarts. Historical versions without the field preserve immediate SL.
+The option appears beside the existing SL price in the same design, with a fixed
+30-second toggle. This task explicitly includes this frontend implementation.
+No extra timers/threads, backfill, schema migration or LIVE changes.

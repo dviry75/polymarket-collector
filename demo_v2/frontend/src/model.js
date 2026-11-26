@@ -38,14 +38,14 @@ export function formatFee(value) {
   try {return '$'+formatDecimal(value,Math.max(3,decimalParts(value).scale));}
   catch {return '—';}
 }
-export const freshRule = () => ({id:'',versionId:'',name:'',markets:['BTC 5m'],entry:'0.74',shares:'5',frequency:1,tpOn:false,tp:'0.96',slOn:false,sl:'0.66',enabled:true,archived:false,schedule:/** @type {{day:number,start:string,end:string}[]} */([]),windows:/** @type {{start:number,end:number}[]} */([]),conditions:/** @type {{op:string,measure:string,direction:string,min:string,max:string}[]} */([]),tradeCount:0,wallet:'0',pnl:'0'});
+export const freshRule = () => ({id:'',versionId:'',name:'',markets:['BTC 5m'],entry:'0.74',shares:'5',frequency:1,tpOn:false,tp:'0.96',slOn:false,sl:'0.66',slDelayOn:false,enabled:true,archived:false,schedule:/** @type {{day:number,start:string,end:string}[]} */([]),windows:/** @type {{start:number,end:number}[]} */([]),conditions:/** @type {{op:string,measure:string,direction:string,min:string,max:string}[]} */([]),tradeCount:0,wallet:'0',pnl:'0'});
 /** @param {any} row */
 export function mapRule(row) {
   const s=row.spec;
   /** @type {Record<string,string>} */const comparisons={GREATER_THAN:'Greater Than',LESS_THAN:'Less Than',BETWEEN:'Between'};
   /** @type {Record<string,string>} */const directions={POSITIVE:'Positive',NEGATIVE:'Negative',ABSOLUTE:'Either / Absolute'};
   return {...freshRule(),id:row.id,versionId:row.current_version_id,name:s.name,markets:s.markets.map((/** @type {string} */m)=>m.replace('-',' ')),entry:s.entry_trigger,shares:s.gross_shares,frequency:s.entry_frequency,
-    tpOn:s.take_profit!=null,tp:s.take_profit??'0.96',slOn:s.stop_loss!=null,sl:s.stop_loss??'0.66',enabled:s.enabled,archived:s.archived,
+    tpOn:s.take_profit!=null,tp:s.take_profit??'0.96',slOn:s.stop_loss!=null,sl:s.stop_loss??'0.66',slDelayOn:s.stop_loss_delay_enabled??false,enabled:s.enabled,archived:s.archived,
     schedule:s.weekly_schedule.map((/** @type {any} */v)=>({day:(v.weekday+1)%7,start:v.start,end:v.end})),
     windows:s.entry_windows.map((/** @type {any} */v)=>({start:v.start_seconds,end:v.end_seconds})),
     conditions:s.underlying_filters.map((/** @type {any} */v)=>({measure:v.measurement==='PERCENT'?'Percentage':'Price Amount',op:comparisons[v.comparison],direction:directions[v.direction],min:v.lower,max:v.upper??''})),
@@ -54,7 +54,7 @@ export function mapRule(row) {
 /** @param {ReturnType<typeof freshRule>} r */
 export function rulePayload(r) {
   return {name:r.name.trim(),markets:r.markets.map(m=>m.replace(' ','-')),entry_trigger:r.entry,gross_shares:r.shares,entry_frequency:r.frequency,
-    take_profit:r.tpOn?r.tp:null,stop_loss:r.slOn?r.sl:null,enabled:r.enabled,archived:r.archived,
+    take_profit:r.tpOn?r.tp:null,stop_loss:r.slOn?r.sl:null,stop_loss_delay_enabled:r.slOn&&r.slDelayOn,enabled:r.enabled,archived:r.archived,
     weekly_schedule:r.schedule.map(v=>({weekday:(v.day+6)%7,start:v.start,end:v.end})),entry_windows:r.windows.map(v=>({start_seconds:v.start,end_seconds:v.end})),
     underlying_filters:r.conditions.map(v=>({measurement:v.measure==='Percentage'?'PERCENT':'ABSOLUTE',comparison:({'Greater Than':'GREATER_THAN','Less Than':'LESS_THAN','Between':'BETWEEN'})[v.op],direction:({'Positive':'POSITIVE','Negative':'NEGATIVE','Either / Absolute':'ABSOLUTE'})[v.direction],lower:v.min,upper:v.op==='Between'?v.max:null}))};
 }

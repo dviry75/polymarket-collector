@@ -131,6 +131,7 @@ class RuleSpec(FrozenModel):
     entry_frequency: Annotated[int, Field(ge=1, strict=True)] = 1
     take_profit: Decimal | None = None
     stop_loss: Decimal | None = None
+    stop_loss_delay_enabled: Annotated[bool, Field(strict=True)] = False
     weekly_schedule: tuple[WeeklyRange, ...] = ()
     entry_windows: tuple[EntryWindow, ...] = ()
     underlying_filters: tuple[MovementFilter, ...] = ()
@@ -160,6 +161,8 @@ class RuleSpec(FrozenModel):
             raise ValueError("TP must be above entry and <= 1")
         if self.stop_loss is not None and not 0 <= self.stop_loss < self.entry_trigger:
             raise ValueError("SL must be below entry and >= 0")
+        if self.stop_loss_delay_enabled and self.stop_loss is None:
+            raise ValueError("stop-loss delay requires an enabled stop loss")
         if self.archived and self.enabled:
             raise ValueError("archived rules cannot be enabled")
         return self
@@ -188,3 +191,9 @@ class EntryAmounts:
 
 def classify(pnl: Decimal) -> Result:
     return Result.POSITIVE if pnl > 0 else Result.NEGATIVE if pnl < 0 else Result.BREAK_EVEN
+
+
+def stop_loss_ready(position, observed_at: datetime) -> bool:
+    """Use the entry-version opt-in and persisted entry time; never replay a dip."""
+    delay = 30 if position["stop_loss_delay_enabled"] else 0
+    return (observed_at-datetime.fromisoformat(position["entry_at"])).total_seconds() >= delay

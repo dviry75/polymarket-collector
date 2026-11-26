@@ -146,3 +146,13 @@ shared with the existing single manual-export queue and its three recipients.
 POST filters `{instance,start,end}` export all saved paired snapshots in one
 instance and <=24h inclusive range. See `RESEARCH_MAIL_EXPORT.md` for safety,
 limits, precise price units and SMTP acceptance semantics.
+
+## Stop-loss delay opt-in
+
+Rule create/update/view and entry rule snapshots include strict boolean
+`stop_loss_delay_enabled`, default `false`. `true` requires non-null `stop_loss`;
+invalid types or enabling without SL are rejected. The fixed delay is 30 seconds
+from the persisted entry observation timestamp, per position. The entry version
+remains authoritative after edits. Legacy snapshots omit the field and read as
+false. No delayed forced close: a fresh bid must still meet the SL threshold at
+or after the boundary. TP and official resolution do not wait.
