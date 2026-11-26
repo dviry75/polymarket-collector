@@ -21,12 +21,15 @@ from .providers.subscriptions import current_instances, subscription_demand
 from .providers.underlying import BinanceResearchProvider
 from .streams import ObservationRejected
 from .research.recorder import MarketRecorder, targets as research_targets
+from .research.control import ResearchControl
 
 
 class DemoRuntime:
     def __init__(self, config, repository, health, decisions, telemetry, providers=None,
                  *, clock=lambda:datetime.now(timezone.utc)):
         self.recorder = MarketRecorder(config.research, clock=clock)
+        self.research_control = ResearchControl(self.recorder, self.start_research)
+        self._research_task = None
         self.config, self.repository, self.health, self.decisions = config, repository, health, decisions
         self.clock, self.telemetry = clock, telemetry
         self.providers = providers or Providers()
@@ -454,7 +457,7 @@ class DemoRuntime:
         if isinstance(self.providers.market_data,MarketDataPool):
             self.streams=self.providers.market_data.streams
         if self.config.research.enabled:
-            self.tasks.append(asyncio.create_task(self.run_recorder(), name="demo-research-sampler"))
+            self.start_research()
         for key,stream in self.streams.items():
             stream.on_state_change=lambda generation,active,k=key:self.owner.fence_stream(k,generation,active)
         self.engine_ok=True
@@ -473,6 +476,13 @@ class DemoRuntime:
         self.tasks.append(asyncio.create_task(self.monitor_loop(),name="demo-loop-monitor"))
         for name,operation,interval in jobs:
             self.tasks.append(asyncio.create_task(self._worker(name,operation,interval),name="demo-"+name))
+        self.tasks.append(asyncio.create_task(self.research_control.run(), name="demo-research-control"))
+
+    def start_research(self):
+        if self._research_task is not None:
+            raise RuntimeError('RESEARCH_START_ALREADY_ATTEMPTED')
+        self._research_task = asyncio.create_task(self.run_recorder(), name="demo-research-sampler")
+        self.tasks.append(self._research_task)
 
     async def run_recorder(self):
         # Research preflight/SQLite startup must not delay the trading workers.

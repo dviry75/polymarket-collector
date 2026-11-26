@@ -1,5 +1,12 @@
 # DEMO V2 — Validation Matrix
 
+Warm research control: root-only regular single-link bounded file, no writable
+group/other permissions, exact PID/start ticks/boot, fresh monotonic timestamp,
+canonical UUID, no duplicate/extra fields or symlink/FIFO. One START attempt even
+after rejection; no rearm after safety stop. Native memory/queue/storage gates
+remain. Start/stop recording with identical decision-owner PID and financial
+state; read API must follow the same recorder object; no public control writes.
+
 Entry: 0.75→0.74 with trigger 0.74 = one entry; 0.75→0.73 = none; repeated 0.74 = no retrigger; 0.74→0.73→0.74 = new trigger if frequency remains.
 
 Frequency: default 1; frequency 2 allows two entries while first can remain open; shared UP/DOWN; resets next market instance.

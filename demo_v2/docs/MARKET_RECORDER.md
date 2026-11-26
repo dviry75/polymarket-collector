@@ -130,3 +130,33 @@ behavior above; continuous storage recovery tests remain distinct. No production
 CONTINUOUS activation is authorized. Operator activation must also reset ENABLED
 on disk to false after the current process has consumed the approved setting,
 so a later app restart cannot silently re-enable research.
+
+## Warm pilot control — 27 November 2026
+
+The operator may now start the already-warmed application recorder without an
+app/decision-owner restart. Keep private `DEMO_RESEARCH_ENABLED=false` on disk.
+An operator-managed guardian/watchdog and a fresh >=15-minute authenticated OFF
+baseline remain prerequisites. This changes activation only; all native resource,
+storage, freshness, one-writer, budget/duration and no-backfill checks remain.
+
+`/run/polymarket-demo-research.control` accepts one bounded JSON command, published
+atomically by guest root with mode0644. No web write route is added. Required
+fields: `version:1`, lowercase UUID hex `request_id`, `action:START|STOP`, integer
+`pid`, integer `process_start_ticks` (Linux stat field22), exact guest `boot_id`,
+and `issued_monotonic` no more than30 seconds old and never in the future. Only a
+root-owned regular single-link file without group/other write permission is read;
+symlinks/FIFOs/oversize/duplicate JSON keys/unknown fields are rejected.
+
+START changes only the existing recorder's in-memory enabled flag and creates its
+sampler task. The same object remains connected to research reads, export guards,
+resource callbacks and subscription demand. Financial state/decisions are not
+reloaded. Only one START attempt is allowed per application process, even if
+resource admission rejects it or a later safety stop occurs. STOP affects only
+research. No command clears a stop event, removes the root stop latch or rearms a
+used pilot database. Requests bound to an old PID/start time/boot cannot replay.
+
+The authenticated read-only status adds a `control` object with `available`,
+`start_attempted`, `last_request_id` and fixed `result` codes. Runtime ACTIVE/OFF/
+STOPPED and actual durable rows remain the recording source of truth; accepted
+control alone never proves recording. A separately approved operator retry must
+preserve/inspect earlier attempt evidence and safety latches before preparation.

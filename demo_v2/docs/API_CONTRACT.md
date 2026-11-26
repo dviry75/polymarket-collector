@@ -1,5 +1,10 @@
 # DEMO V2 — Backend API Contract Requirements
 
+27 November2026: read-only `GET /demo/api/v1/research/status` also exposes
+`control:{available,start_attempted,last_request_id,result}` for root-local warm
+pilot activation. No HTTP start/stop route is exposed. Existing `live.active` and
+durable snapshots, not control acceptance, prove recording. See MARKET_RECORDER.md.
+
 Product-level contract; exact schemas may evolve. Frontend is separate.
 
 Principles: authenticated JSON APIs, unambiguous timestamps, decimal-safe money/prices, pagination, documented filters, stable machine-readable errors, health/freshness semantics, no secrets.

@@ -82,7 +82,9 @@ async def status(request:Request):
     reason=live['reason']
     state='ACTIVE' if live['active'] else 'OFF' if reason in ('OFF','STOPPED') else 'STARTING' if reason=='STARTING' else 'STOPPED'
     used=durable.get('budget_used_bytes')
-    return dict(state=state,live=live,durable=durable,budget_percent=100*used/reads.recorder.config.budget_bytes if used is not None else None)
+    return dict(state=state,live=live,durable=durable,
+                control=request.app.state.runtime.research_control.status(),
+                budget_percent=100*used/reads.recorder.config.budget_bytes if used is not None else None)
 
 
 @router.get('/markets')
