@@ -233,3 +233,15 @@ rather than introducing an unrelated hypervisor or bridging into the home LAN.
   outbound access to the LAN/host; additional host-enforced rules are intentional.
 - [systemd service sandbox controls](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 - [QEMU event-loop worker pool defaults](https://www.qemu.org/docs/master/interop/qemu-storage-daemon-qmp-ref.html#object-EventLoopBaseProperties)
+
+## Private research-volume release backups (26 November 2026)
+
+`controller.py deploy --research-backups` keeps both verified, quiescent SQLite
+backups under the existing root0700 separate-mounted
+`/var/lib/polymarket-demo-research/deployment-backups`. The updater fails closed
+if the mount is absent, on the root device, linked, or not private, and checks
+the 4GB backup/system reserve before staging. No fallback or pruning. Both
+backups are made after a clean DEMO stop; failure restarts the current release.
+Existing backup destinations remain the default without the explicit option.
+For the new rule fields, retain f2f0507e6675c0720a6c6f55374c94b6c867bb3a as the
+compatible fallback. Do not roll back to7390 after saving the new fields.

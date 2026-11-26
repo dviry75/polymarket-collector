@@ -127,7 +127,23 @@ def promote(release):
     pending.replace(ROOT/'current')
 
 
-def update(bundle, expected):
+RESEARCH_BACKUPS = Path('/var/lib/polymarket-demo-research/deployment-backups')
+
+def backup_directory(use_research=False):
+    if not use_research:
+        return Path('/var/backups/polymarket-demo-v2')
+    mount = RESEARCH_BACKUPS.parent
+    if (mount.is_symlink() or not os.path.ismount(mount)
+            or mount.stat().st_dev == Path('/').stat().st_dev
+            or RESEARCH_BACKUPS.is_symlink() or not RESEARCH_BACKUPS.is_dir()):
+        raise RuntimeError('Separate research backup volume unavailable; no system-disk fallback')
+    stat = RESEARCH_BACKUPS.stat()
+    if stat.st_uid != 0 or stat.st_mode & 0o077:
+        raise RuntimeError('Research backups must remain root-private')
+    return RESEARCH_BACKUPS
+
+
+def update(bundle, expected, research_backups=False):
     if os.geteuid() != 0:
         raise PermissionError('Administrator authentication is required; run the prepared command with sudo')
     manifest = read_manifest(bundle, expected)
@@ -144,6 +160,12 @@ def update(bundle, expected):
     if 'demo_v2.app:create_app' not in property_value('ExecStart'):
         raise RuntimeError('Unexpected service entrypoint')
     wait_alive()
+    backup_dir = backup_directory(research_backups)
+    estimate = 2 * (DATABASE.stat().st_size + 256*1024**2)
+    if shutil.disk_usage(backup_dir).free < estimate + 4_000_000_000:
+        raise RuntimeError('Insufficient backup space including the 4GB reserve')
+    if shutil.disk_usage(ROOT).free < 4_500_000_000 + (0 if research_backups else estimate):
+        raise RuntimeError('Insufficient system space for safe release and backups')
     private = Path(tempfile.mkdtemp(prefix='polymarket-demo-update-',dir='/var/tmp'))
     os.chmod(private,0o700)
     for name, checksum in manifest['files'].items():
@@ -176,17 +198,21 @@ def update(bundle, expected):
     test_env = {**ENV,'PYTHONPATH':str(release/'app')+':'+str(release/'app/polymarket-collector')}
     run('runuser','-u','polymarket-demo-v2','--',python,'-m','demo_v2.deploy.release_check',env=test_env,cwd=release/'app')
     # Nothing in the immutable release contains an env/credential/DB copy.
-    backup_dir = Path('/var/backups/polymarket-demo-v2')
     backup_dir.mkdir(mode=0o700,exist_ok=True)
     backup = backup_dir/('before-'+manifest['release_sha']+'-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'.sqlite3')
-    run(python,str(release/'app/demo_v2/deploy/backup_sqlite.py'),
-        '--source',str(DATABASE),'--destination',str(backup))
     if (ROOT/'current').resolve() != previous:
         raise RuntimeError('Concurrent release change; refusing promotion')
     previous_ids = state_ids()
     switched = False
     try:
         run('systemctl','stop',UNIT)
+        if property_value('MainPID') != '0' or property_value('Result') != 'success':
+            raise RuntimeError('DEMO did not stop cleanly; no promotion')
+        # Both backups are taken while quiescent: no unbounded online-backup
+        # restarts under concurrent writes. Any failure restarts the old code.
+        backup_directory(research_backups)  # Recheck the mount after stopping.
+        run(python,str(release/'app/demo_v2/deploy/backup_sqlite.py'),
+            '--source',str(DATABASE),'--destination',str(backup))
         # Quiescent final backup makes the actual promotion point recoverable.
         final_backup = backup.with_name(backup.stem+'-stopped.sqlite3')
         run(python,str(release/'app/demo_v2/deploy/backup_sqlite.py'),
@@ -235,12 +261,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle',type=Path,required=True)
     parser.add_argument('--manifest-sha256',required=True)
+    parser.add_argument('--research-backups',action='store_true')
     args=parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit('Administrator authentication required: use sudo with this prepared command')
     with Path('/run/lock/polymarket-demo-v2-deploy.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        update(args.bundle.resolve(),args.manifest_sha256)
+        update(args.bundle.resolve(),args.manifest_sha256,args.research_backups)
 
 
 if __name__=='__main__':

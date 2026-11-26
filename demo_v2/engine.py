@@ -83,7 +83,7 @@ class DemoEngine:
                 "execution":{"model":VIRTUAL_EXECUTION,"liquidity_role":LiquidityRole.TAKER.value,
                              "fee_application":"ONCE_PER_VIRTUAL_EXECUTION"}}
             # Exits are independent of current rule enablement, schedules and entry health.
-            for row in conn.execute("SELECT p.*,COALESCE(json_extract(v.snapshot_json,'$.stop_loss_delay_enabled'),0) AS stop_loss_delay_enabled FROM demo_v2_positions p JOIN demo_v2_rule_versions v ON v.id=p.rule_version_id WHERE p.status='OPEN' AND p.instance_id=? AND p.token_id=?",
+            for row in conn.execute("SELECT p.*,CASE WHEN json_extract(v.snapshot_json,'$.stop_loss_delay_enabled') THEN COALESCE(json_extract(v.snapshot_json,'$.stop_loss_delay_seconds'),30) ELSE 0 END AS stop_loss_delay_seconds FROM demo_v2_positions p JOIN demo_v2_rule_versions v ON v.id=p.rule_version_id WHERE p.status='OPEN' AND p.instance_id=? AND p.token_id=?",
                                     (instance.instance_id,obs.token_id)).fetchall():
                 bid = obs.best_bid
                 if obs.observed_at < datetime.fromisoformat(row["entry_at"]):

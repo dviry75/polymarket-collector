@@ -15,7 +15,8 @@ for(const [name,width,height] of [['desktop',1440,1000],['mobile',390,844]]) {
     await expect(toggle).toHaveAttribute('aria-checked','false');
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-checked','true');
-    await expect(page.locator('#rule-summary')).toContainText('השהיה 30 שניות');
+    await page.locator('[data-draft=slDelaySeconds]').fill('47');
+    await expect(page.locator('#rule-summary')).toContainText('השהיה 47 שניות');
     await toggle.scrollIntoViewIfNeeded();
     expect(await page.locator('.stop-loss-delay').evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
     await page.screenshot({path:'test-results/stop-loss-delay-'+name+'.png',fullPage:true});
@@ -24,8 +25,10 @@ for(const [name,width,height] of [['desktop',1440,1000],['mobile',390,844]]) {
     const result=await page.request.get('/demo/api/v1/rules');
     const rule=(await result.json()).items.find(r=>r.spec.name==='SL delay '+name);
     expect(rule.spec.stop_loss_delay_enabled).toBe(true);
+    expect(rule.spec.stop_loss_delay_seconds).toBe(47);
     await page.locator('[data-edit="'+rule.id+'"]').first().click();
     await expect(toggle).toHaveAttribute('aria-checked','true');
+    await expect(page.locator('[data-draft=slDelaySeconds]')).toHaveValue('47');
     await toggle.click();
     await page.locator('#rule-form button[type=submit]').click();
     await expect(page.locator('[data-testid=rules-table]')).toBeVisible();

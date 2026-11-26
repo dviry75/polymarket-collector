@@ -102,3 +102,13 @@ test('stop loss delay is opt-in and survives edit/duplicate payloads',()=>{
   const legacy={...p};delete legacy.stop_loss_delay_enabled;
   assert.equal(mapRule({id:'old',spec:legacy}).slDelayOn,false);
 });
+
+test('selected stop-loss delay seconds are validated and preserved',()=>{
+  for(const seconds of [1,15,47,120,3600]){
+    const r={...freshRule(),name:'custom',slOn:true,slDelayOn:true,slDelaySeconds:seconds};
+    assert.deepEqual(validateRule(r),[]);
+    const p=rulePayload(r);assert.equal(p.stop_loss_delay_seconds,seconds);
+    assert.equal(mapRule({id:'test',spec:p}).slDelaySeconds,seconds);
+  }
+  for(const seconds of [0,-1,3601,1.5,NaN])assert.ok(validateRule({...freshRule(),name:'bad',slDelaySeconds:seconds}).length);
+});

@@ -167,7 +167,8 @@ def release(args):
     remote=ssh('mktemp','-d','/home/demoadmin/demo-release-XXXXXX',capture=True).strip()
     if not re.fullmatch('/home/demoadmin/demo-release-[A-Za-z0-9]+',remote):raise RuntimeError('Unexpected guest staging path')
     run('scp',*SSH_OPTIONS,'-r',str(output)+'/.',TARGET+':'+remote+'/')
-    ssh('sudo','-n','/usr/bin/python3',remote+'/update_release.py','--bundle',remote,'--manifest-sha256',checksum)
+    extra=['--research-backups'] if getattr(args,'research_backups',False) else []
+    ssh('sudo','-n','/usr/bin/python3',remote+'/update_release.py','--bundle',remote,'--manifest-sha256',checksum,*extra)
     print('VM release deployed: '+sha)
 
 
@@ -182,6 +183,7 @@ def main():
     deploy=commands.add_parser('deploy');deploy.add_argument('--sha',default='HEAD')
     deploy.add_argument('--output',type=Path,required=True);deploy.add_argument('--node',type=Path)
     deploy.add_argument('--wheels',type=Path)
+    deploy.add_argument('--research-backups',action='store_true')
     args=parser.parse_args()
     if args.action=='prepare-migration':migration(args)
     else:release(args)

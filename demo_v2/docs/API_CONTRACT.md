@@ -156,3 +156,9 @@ from the persisted entry observation timestamp, per position. The entry version
 remains authoritative after edits. Legacy snapshots omit the field and read as
 false. No delayed forced close: a fresh bid must still meet the SL threshold at
 or after the boundary. TP and official resolution do not wait.
+
+26 November follow-up: delay is now user-selectable with strict integer
+`stop_loss_delay_seconds` from 1 through 3600, default 30. The enabled toggle
+remains false by default. The selected duration is immutable per entry version;
+all boundary, freshness, concurrent-position and no-backfill semantics above
+apply to the chosen duration. UI shows seconds beside the SL field.

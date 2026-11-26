@@ -38,14 +38,14 @@ export function formatFee(value) {
   try {return '$'+formatDecimal(value,Math.max(3,decimalParts(value).scale));}
   catch {return '—';}
 }
-export const freshRule = () => ({id:'',versionId:'',name:'',markets:['BTC 5m'],entry:'0.74',shares:'5',frequency:1,tpOn:false,tp:'0.96',slOn:false,sl:'0.66',slDelayOn:false,enabled:true,archived:false,schedule:/** @type {{day:number,start:string,end:string}[]} */([]),windows:/** @type {{start:number,end:number}[]} */([]),conditions:/** @type {{op:string,measure:string,direction:string,min:string,max:string}[]} */([]),tradeCount:0,wallet:'0',pnl:'0'});
+export const freshRule = () => ({id:'',versionId:'',name:'',markets:['BTC 5m'],entry:'0.74',shares:'5',frequency:1,tpOn:false,tp:'0.96',slOn:false,sl:'0.66',slDelayOn:false,slDelaySeconds:30,enabled:true,archived:false,schedule:/** @type {{day:number,start:string,end:string}[]} */([]),windows:/** @type {{start:number,end:number}[]} */([]),conditions:/** @type {{op:string,measure:string,direction:string,min:string,max:string}[]} */([]),tradeCount:0,wallet:'0',pnl:'0'});
 /** @param {any} row */
 export function mapRule(row) {
   const s=row.spec;
   /** @type {Record<string,string>} */const comparisons={GREATER_THAN:'Greater Than',LESS_THAN:'Less Than',BETWEEN:'Between'};
   /** @type {Record<string,string>} */const directions={POSITIVE:'Positive',NEGATIVE:'Negative',ABSOLUTE:'Either / Absolute'};
   return {...freshRule(),id:row.id,versionId:row.current_version_id,name:s.name,markets:s.markets.map((/** @type {string} */m)=>m.replace('-',' ')),entry:s.entry_trigger,shares:s.gross_shares,frequency:s.entry_frequency,
-    tpOn:s.take_profit!=null,tp:s.take_profit??'0.96',slOn:s.stop_loss!=null,sl:s.stop_loss??'0.66',slDelayOn:s.stop_loss_delay_enabled??false,enabled:s.enabled,archived:s.archived,
+    tpOn:s.take_profit!=null,tp:s.take_profit??'0.96',slOn:s.stop_loss!=null,sl:s.stop_loss??'0.66',slDelayOn:s.stop_loss_delay_enabled??false,slDelaySeconds:s.stop_loss_delay_seconds??30,enabled:s.enabled,archived:s.archived,
     schedule:s.weekly_schedule.map((/** @type {any} */v)=>({day:(v.weekday+1)%7,start:v.start,end:v.end})),
     windows:s.entry_windows.map((/** @type {any} */v)=>({start:v.start_seconds,end:v.end_seconds})),
     conditions:s.underlying_filters.map((/** @type {any} */v)=>({measure:v.measurement==='PERCENT'?'Percentage':'Price Amount',op:comparisons[v.comparison],direction:directions[v.direction],min:v.lower,max:v.upper??''})),
@@ -54,7 +54,7 @@ export function mapRule(row) {
 /** @param {ReturnType<typeof freshRule>} r */
 export function rulePayload(r) {
   return {name:r.name.trim(),markets:r.markets.map(m=>m.replace(' ','-')),entry_trigger:r.entry,gross_shares:r.shares,entry_frequency:r.frequency,
-    take_profit:r.tpOn?r.tp:null,stop_loss:r.slOn?r.sl:null,stop_loss_delay_enabled:r.slOn&&r.slDelayOn,enabled:r.enabled,archived:r.archived,
+    take_profit:r.tpOn?r.tp:null,stop_loss:r.slOn?r.sl:null,stop_loss_delay_enabled:r.slOn&&r.slDelayOn,stop_loss_delay_seconds:r.slDelaySeconds,enabled:r.enabled,archived:r.archived,
     weekly_schedule:r.schedule.map(v=>({weekday:(v.day+6)%7,start:v.start,end:v.end})),entry_windows:r.windows.map(v=>({start_seconds:v.start,end_seconds:v.end})),
     underlying_filters:r.conditions.map(v=>({measurement:v.measure==='Percentage'?'PERCENT':'ABSOLUTE',comparison:({'Greater Than':'GREATER_THAN','Less Than':'LESS_THAN','Between':'BETWEEN'})[v.op],direction:({'Positive':'POSITIVE','Negative':'NEGATIVE','Either / Absolute':'ABSOLUTE'})[v.direction],lower:v.min,upper:v.op==='Between'?v.max:null}))};
 }
@@ -69,6 +69,7 @@ export function validateRule(r) {
   if(!Number.isSafeInteger(r.frequency)||r.frequency<1)errors.push('תדירות הכניסה חייבת להיות מספר שלם חיובי.');
   if(r.tpOn&&(!valid(r.tp)||!valid(r.entry)||compareDecimal(r.tp,r.entry)<=0||compareDecimal(r.tp,'1')>0))errors.push('יעד הרווח חייב להיות מעל מחיר הכניסה ועד 1.');
   if(r.slOn&&(!valid(r.sl)||!valid(r.entry)||compareDecimal(r.sl,r.entry)>=0||compareDecimal(r.sl,'0')<0))errors.push('עצירת ההפסד חייבת להיות מ־0 ועד מתחת למחיר הכניסה.');
+  if(!Number.isSafeInteger(r.slDelaySeconds)||r.slDelaySeconds<1||r.slDelaySeconds>3600)errors.push('משך ההשהיה חייב להיות מספר שלם בין 1 ל־3600 שניות.');
   if(r.schedule.some(s=>!Number.isInteger(s.day)||s.day<0||s.day>6||!/^\d{2}:\d{2}(:\d{2})?$/.test(s.start)||!/^\d{2}:\d{2}(:\d{2})?$/.test(s.end)||s.start===s.end))errors.push('לכל טווח שבועי נדרשות שעות התחלה וסיום שונות.');
   if(r.windows.some(w=>!Number.isSafeInteger(w.start)||!Number.isSafeInteger(w.end)||w.start<0||w.end<=w.start))errors.push('לכל חלון נדרשים זמני התחלה וסיום תקינים בשניות מתחילת השוק.');
   for(const c of r.conditions)if(!valid(c.min)||compareDecimal(c.min,'0')<0||c.op==='Between'&&(!valid(c.max)||compareDecimal(c.max,c.min)<0))errors.push('גבולות התנועה חייבים להיות לא שליליים; הגבול העליון חייב להיות לפחות הגבול התחתון.');

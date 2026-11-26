@@ -135,3 +135,28 @@ def test_each_concurrent_position_has_its_own_entry_timer(repository, market, ca
     now[0]=entered+timedelta(seconds=40)
     worker.process(quote(5,ask='0.70',bid='0.62',at=now[0]),market)
     assert len(repository.positions(status='CLOSED')) == 2
+
+
+@pytest.mark.parametrize('cached', [False,True])
+@pytest.mark.parametrize('seconds', [1,15,47,120,3600])
+def test_configurable_delay_boundary(repository,market,cached,seconds):
+    rule,worker,now,entered=setup(repository,market,cached)
+    # A second rule has its own selected delay, captured before its entry.
+    repository.update_rule(rule['id'],rule['spec'].model_copy(update={'enabled':False}))
+    custom=repository.create_rule(RuleSpec(name='custom',markets=(market.definition.key,),
+        entry_trigger='0.75',stop_loss='0.66',stop_loss_delay_enabled=True,stop_loss_delay_seconds=seconds))
+    if cached:worker.refresh()
+    now[0]=entered+timedelta(seconds=1)
+    worker.process(quote(2,ask='0.75',at=now[0]),market)
+    custom_entry=now[0]
+    for seq,offset in [(3,seconds-0.000001),(4,seconds)]:
+        now[0]=custom_entry+timedelta(seconds=offset)
+        worker.process(quote(seq,ask='0.70',bid='0.63',at=now[0]),market)
+        assert repository.positions(rule_id=custom['id'])[0]['status']==('OPEN' if seq==3 else 'CLOSED')
+
+
+@pytest.mark.parametrize('seconds',[0,-1,3601,1.5,'30',True,None])
+def test_delay_duration_rejects_invalid_values(seconds):
+    with pytest.raises(ValidationError):
+        RuleSpec(name='bad',markets=('ETH-1h',),entry_trigger='0.74',stop_loss='0.66',
+            stop_loss_delay_enabled=True,stop_loss_delay_seconds=seconds)

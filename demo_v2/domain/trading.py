@@ -132,6 +132,7 @@ class RuleSpec(FrozenModel):
     take_profit: Decimal | None = None
     stop_loss: Decimal | None = None
     stop_loss_delay_enabled: Annotated[bool, Field(strict=True)] = False
+    stop_loss_delay_seconds: Annotated[int, Field(strict=True, ge=1, le=3600)] = 30
     weekly_schedule: tuple[WeeklyRange, ...] = ()
     entry_windows: tuple[EntryWindow, ...] = ()
     underlying_filters: tuple[MovementFilter, ...] = ()
@@ -195,5 +196,5 @@ def classify(pnl: Decimal) -> Result:
 
 def stop_loss_ready(position, observed_at: datetime) -> bool:
     """Use the entry-version opt-in and persisted entry time; never replay a dip."""
-    delay = 30 if position["stop_loss_delay_enabled"] else 0
+    delay = position["stop_loss_delay_seconds"]
     return (observed_at-datetime.fromisoformat(position["entry_at"])).total_seconds() >= delay

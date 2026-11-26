@@ -70,11 +70,11 @@ class CachedEngine(DemoEngine):
         with self.repository.database.connect() as conn:
             self.counts = {(r["rule_id"],r["instance_id"]):r["count"] for r in conn.execute("SELECT * FROM demo_v2_entry_counts")}
             delays = {r["id"]:r["delay"] for r in conn.execute("""SELECT DISTINCT v.id,
-                COALESCE(json_extract(v.snapshot_json,'$.stop_loss_delay_enabled'),0) AS delay
+                CASE WHEN json_extract(v.snapshot_json,'$.stop_loss_delay_enabled') THEN COALESCE(json_extract(v.snapshot_json,'$.stop_loss_delay_seconds'),30) ELSE 0 END AS delay
                 FROM demo_v2_rule_versions v JOIN demo_v2_positions p ON p.rule_version_id=v.id
                 WHERE p.status='OPEN'""")}
         for position in self.open_positions:
-            position["stop_loss_delay_enabled"] = delays[position["rule_version_id"]]
+            position["stop_loss_delay_seconds"] = delays[position["rule_version_id"]]
 
     def _eligible(self, rule, obs, instance, reference, now):
         spec=rule["spec"]

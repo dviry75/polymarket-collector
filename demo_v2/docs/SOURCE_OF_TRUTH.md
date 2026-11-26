@@ -103,3 +103,9 @@ restarts. Historical versions without the field preserve immediate SL.
 The option appears beside the existing SL price in the same design, with a fixed
 30-second toggle. This task explicitly includes this frontend implementation.
 No extra timers/threads, backfill, schema migration or LIVE changes.
+
+26 November follow-up: delay is now user-selectable with strict integer
+`stop_loss_delay_seconds` from 1 through 3600, default 30. The enabled toggle
+remains false by default. The selected duration is immutable per entry version;
+all boundary, freshness, concurrent-position and no-backfill semantics above
+apply to the chosen duration. UI shows seconds beside the SL field.

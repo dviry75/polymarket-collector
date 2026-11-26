@@ -34,3 +34,9 @@ TP/resolution remain immediate. Independent concurrent entry timers, immutable
 entry versions after edits/disable, restart from persisted entry time, stale
 quotes rejected and legacy versions immediate. Both direct/cached engines and
 desktop/mobile create/edit persistence must pass.
+
+26 November follow-up: delay is now user-selectable with strict integer
+`stop_loss_delay_seconds` from 1 through 3600, default 30. The enabled toggle
+remains false by default. The selected duration is immutable per entry version;
+all boundary, freshness, concurrent-position and no-backfill semantics above
+apply to the chosen duration. UI shows seconds beside the SL field.
