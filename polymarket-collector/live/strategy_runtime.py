@@ -20,6 +20,7 @@ from .entry_liquidity import EntryLiquidityCollector
 from .exit_forensics import ExitEvidenceCollector
 from .exit_supervision import ExitSupervisionTracker
 from .order_book import canonical_decimal, decimal_value
+from .protocol_version import market_protocol_version
 from .repository import LiveRepository, now_iso
 from .strategy import (
     AllInBudget,
@@ -3334,6 +3335,7 @@ class LiveStrategyRuntime:
             "max_spend": entry_params["max_spend"],
             "max_tokens": canonical_decimal(self.policy.max_shares),
             "max_price": "0.76",
+            "protocol_version": market_protocol_version(market),
         }, pre_post_guard=final_pre_post_guard)
         if entry_timing is not None:
             entry_timing["submit_returned_monotonic"] = time.perf_counter()

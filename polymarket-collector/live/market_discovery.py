@@ -5,6 +5,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .repository import LiveRepository, now_iso
+from .protocol_version import (
+    asset_protocol_version,
+    normalize_protocol_version,
+    outcome_asset_id,
+)
 
 
 EXPECTED_SERIES_SLUG = "btc-up-or-down-5m"
@@ -27,16 +32,43 @@ def _outcome_labels(market: dict[str, Any]) -> tuple[str | None, str | None]:
     return (str(yes.get("label") or "") or None, str(no.get("label") or "") or None)
 
 
+def _protocol_version(market: dict[str, Any]) -> tuple[str | None, str]:
+    """Gamma ``version`` (v1/v2); inferred from the asset IDs only when absent."""
+    declared = market.get("version")
+    if declared not in (None, ""):
+        return normalize_protocol_version(declared), "gamma_version"
+    outcomes = market.get("outcomes") or {}
+    yes = (outcomes.get("yes") or {}) if isinstance(outcomes, dict) else {}
+    return asset_protocol_version(yes.get("token_id")), "inferred_from_asset_id"
+
+
 def _outcomes(market: dict[str, Any]) -> tuple[str | None, str | None, bool]:
+    """Outcome asset IDs for the market's protocol, and whether they are safe.
+
+    V2 markets trade by ``position_id`` and V1 by ``token_id`` (Polymarket V2
+    migration guide).  The IDs must also sit in the namespace of that protocol:
+    ``polymarket-client`` picks the signing exchange from the ID, so a mismatch
+    would sign for the wrong exchange and is rejected here (fail closed).
+    """
     outcomes = market.get("outcomes") or {}
     if not isinstance(outcomes, dict):
         return None, None, False
     yes = outcomes.get("yes") or {}
     no = outcomes.get("no") or {}
-    yes_id = str(yes.get("token_id") or "") or None
-    no_id = str(no.get("token_id") or "") or None
+    version, _source = _protocol_version(market)
+    if version is None:
+        return None, None, False
+    yes_id = outcome_asset_id(yes, version)
+    no_id = outcome_asset_id(no, version)
     labels = {str(yes.get("label") or "").lower(), str(no.get("label") or "").lower()}
-    return yes_id, no_id, bool(yes_id and no_id and labels == {"up", "down"})
+    namespace_ok = (
+        asset_protocol_version(yes_id) == version
+        and asset_protocol_version(no_id) == version
+    )
+    return yes_id, no_id, bool(
+        yes_id and no_id and yes_id != no_id and namespace_ok
+        and labels == {"up", "down"}
+    )
 
 
 async def refresh_btc_5m_markets(repo: LiveRepository, client: Any | None = None) -> list[str]:
@@ -66,7 +98,11 @@ async def refresh_btc_5m_markets(repo: LiveRepository, client: Any | None = None
                 }
                 market = markets[0] if isinstance(markets[0], dict) else {}
                 yes_id, no_id, outcome_mapping_ok = _outcomes(market)
+                protocol_version, protocol_version_source = _protocol_version(market)
                 condition_id = str(market.get("condition_id") or "")
+                if protocol_version is None:
+                    await asyncio.to_thread(repo.audit, "market_discovery", "market_scope_validation", "blocked", "UNKNOWN_PROTOCOL_VERSION", {"event_id": slug, "condition_id": condition_id, "declared_version": str(market.get("version"))[:20]})
+                    continue
                 if not condition_id or not yes_id or not no_id:
                     continue
                 books = [
@@ -117,7 +153,7 @@ async def refresh_btc_5m_markets(repo: LiveRepository, client: Any | None = None
                     "rfq_enabled": False,
                     "accepting_orders": accepting,
                     "market_resolved": state.get("closed") is True,
-                    "source": "polymarket-client-0.1.0b21",
+                    "source": "polymarket-client-0.20.1",
                     "last_update_at": now_iso(),
                     "raw_market_info": {
                         "slug": slug,
@@ -132,6 +168,8 @@ async def refresh_btc_5m_markets(repo: LiveRepository, client: Any | None = None
                         "restricted_market_metadata": (event.get("state") or {}).get("restricted"),
                         "seconds_delay": trading.get("seconds_delay"),
                         "market_type": "binary_up_down_5m",
+                        "protocol_version": protocol_version,
+                        "protocol_version_source": protocol_version_source,
                         "neg_risk": (event.get("trading") or {}).get("neg_risk"),
                         "fee_type": trading.get("fee_type"),
                         # Which token is Up: the BTC gate never assumes YES=Up.
@@ -148,7 +186,7 @@ async def refresh_btc_5m_markets(repo: LiveRepository, client: Any | None = None
                 if scope_verified:
                     found.append(condition_id)
                 else:
-                    await asyncio.to_thread(repo.audit, "market_discovery", "market_scope_validation", "blocked", "METADATA_OR_CLOB_MISMATCH", {"event_id": slug, "condition_id": condition_id})
+                    await asyncio.to_thread(repo.audit, "market_discovery", "market_scope_validation", "blocked", "METADATA_OR_CLOB_MISMATCH", {"event_id": slug, "condition_id": condition_id, "protocol_version": protocol_version, "protocol_version_source": protocol_version_source})
             except Exception as exc:
                 await asyncio.to_thread(repo.audit, "market_discovery", "market_discovery_refresh", "error", f"{type(exc).__name__}: {exc}"[:500], {"event_id": slug})
     finally:

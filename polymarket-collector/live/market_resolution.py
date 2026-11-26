@@ -5,12 +5,22 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from .market_discovery import _dump
+from .protocol_version import PROTOCOL_V1, normalize_protocol_version, outcome_asset_id
 from .repository import LiveRepository
 
 
 def _winner(market: dict[str, Any]) -> tuple[str, str] | None:
     outcomes = market.get("outcomes") or {}
     if not isinstance(outcomes, dict):
+        return None
+    # V2 outcomes are identified by position_id, V1 by token_id.  A missing
+    # ``version`` keeps the V1 field; the caller still requires the winner to
+    # equal one of the stored market asset IDs.
+    declared = market.get("version")
+    version = (
+        PROTOCOL_V1 if declared in (None, "") else normalize_protocol_version(declared)
+    )
+    if version is None:
         return None
     winners: list[tuple[str, str]] = []
     for outcome in outcomes.values():
@@ -20,7 +30,7 @@ def _winner(market: dict[str, Any]) -> tuple[str, str] | None:
             price = Decimal(str(outcome.get("price")))
         except (InvalidOperation, ValueError):
             continue
-        token_id = str(outcome.get("token_id") or "")
+        token_id = outcome_asset_id(outcome, version) or ""
         label = str(outcome.get("label") or "")
         if price == Decimal("1") and token_id and label:
             winners.append((token_id, label))

@@ -9,6 +9,6 @@ websockets==15.0.1
 google-cloud-secret-manager==2.30.0
 google-crc32c==1.8.0
 google-cloud-storage==3.13.0
-polymarket-client==0.1.0b21
+polymarket-client==0.20.1
 argon2-cffi==25.1.0
 pytest==9.1.1

@@ -16,6 +16,12 @@ from ..data_api import fetch_all_async
 from ..api_observability import PriorityRequestObserver, RequestPriority
 from ..order_attempts import OrderAttemptRecorder, StartedAttempt
 from ..order_book import canonical_decimal, decimal_value
+from ..protocol_version import (
+    ASSET_TYPE_CONDITIONAL_V1,
+    asset_protocol_version,
+    conditional_asset_type,
+    normalize_protocol_version,
+)
 from ..secrets import (
     EnvSecretProvider,
     GoogleSecretManagerProvider,
@@ -365,6 +371,10 @@ class RealPolymarketTradingAdapter(TradingAdapter):
         self, *, asset_type: str, token_id: str | None = None,
         priority: RequestPriority = RequestPriority.RECONCILIATION,
     ) -> dict[str, Any]:
+        if asset_type == ASSET_TYPE_CONDITIONAL_V1 and token_id:
+            # V2 positions live in the PositionManager ledger and are queried
+            # as CONDITIONAL-V2; a CONDITIONAL query would report zero shares.
+            asset_type = conditional_asset_type(token_id)
         client = await self._client()
         result = await self._request_observer.call(
             "collateral.balance_allowance",
@@ -574,6 +584,17 @@ class RealPolymarketTradingAdapter(TradingAdapter):
         side = str(order.get("side") or "").upper()
         token_id = str(order.get("token_id") or "")
         order_type = str(order.get("order_type") or "").upper()
+        expected_protocol = order.get("protocol_version")
+        if expected_protocol not in (None, ""):
+            # The SDK signs for CTF Exchange or ExchangeV3 by the asset-ID
+            # namespace; never sign when that disagrees with the market.
+            if normalize_protocol_version(expected_protocol) != asset_protocol_version(token_id):
+                return {
+                    "success": False,
+                    "status": "blocked",
+                    "submission_state": "NOT_SUBMITTED",
+                    "failure_reason": "PROTOCOL_VERSION_MISMATCH",
+                }
         requested_amount = _d(order.get("requested_amount_usd"))
         requested_shares = _d(order.get("requested_size"))
         if side == "BUY":
