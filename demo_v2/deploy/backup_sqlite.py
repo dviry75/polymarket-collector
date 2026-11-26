@@ -16,8 +16,13 @@ def backup(source,destination):
         fd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         os.close(fd)
         with sqlite3.connect(destination) as writer:
+            # Bound verification memory while keeping FK/index pages resident.
+            # The prior 2MiB default caused repeated random SSD reads on history.
+            writer.execute('PRAGMA cache_size=-16384')
+            writer.execute('PRAGMA mmap_size=0')
             reader.backup(writer,pages=256,sleep=0.05)
             writer.execute('PRAGMA journal_mode=DELETE')
+            print('DEMO_BACKUP_COPY_COMPLETE_VERIFYING',flush=True)
             if writer.execute('PRAGMA quick_check').fetchone()[0]!='ok' or writer.execute('PRAGMA foreign_key_check').fetchone():
                 raise ValueError('Backup verification failed; do not use this destination')
 
