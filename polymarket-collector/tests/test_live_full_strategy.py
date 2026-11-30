@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -1138,26 +1139,17 @@ def test_manual_pause_cancels_reconciliation_auto_recovery():
         temp.cleanup()
 
 
-def test_strategy_daily_loss_limit_locks_real_entry_path():
+def test_old_ten_dollar_daily_loss_gate_no_longer_pauses_entries():
+    # The daily loss limit is the cash-flow cap (resets at midnight). A
+    # realized -$10 must not put the strategy into a MANUAL_ONLY pause.
     temp, base, strategy = build_repo()
     try:
-        config = LiveConfig(max_daily_realized_loss_usd=Decimal("10"))
-        runtime = LiveStrategyRuntime(config, base, strategy, MockTradingAdapter())
-        day_key = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
-        base.current_daily_limit(day_key, "Asia/Jerusalem")
-        with base.connect() as conn:
-            conn.execute(
-                "UPDATE live_daily_limits SET realized_pnl_usd='-10' WHERE day_key=?",
-                (day_key,),
-            )
-            conn.commit()
-        base.set_state("kill_switch", "false", "operator")
-        base.set_state("canary_armed", "true", "test")
-        strategy.set_pause_entries(False, "operator", "test")
-        assert runtime._daily_loss_blocked()
-        assert base.get_state("kill_switch") == "false"
-        assert base.get_state("canary_armed") == "false"
-        assert strategy.pause_entries()
+        runtime = LiveStrategyRuntime(LiveConfig(), base, strategy, MockTradingAdapter())
+        assert not hasattr(runtime, "_daily_loss_blocked")
+        process = inspect.getsource(LiveStrategyRuntime._process_event)
+        assert "_daily_loss_blocked" not in process
+        assert "current_daily_limit" not in process
+        assert "or losing_cap_blocked" in process
     finally:
         temp.cleanup()
 
@@ -1895,13 +1887,13 @@ def test_entry_decision_hot_path_does_not_query_durable_state():
     for item in forbidden:
         assert item not in source
 
-    # Daily-loss SQLite work is now trigger-only.
+    # No daily-loss SQLite work in the frame path at all (the cap is RAM).
     process_source = inspect.getsource(
         LiveStrategyRuntime._process_event
     )
 
     assert "if has_trigger" in process_source
-    assert "self._daily_loss_blocked()" in process_source
+    assert "self._daily_loss_blocked()" not in process_source
 
 
 def test_hot_state_snapshot_contains_active_position_and_tp_state():

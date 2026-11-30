@@ -10,7 +10,7 @@ import logging
 import re
 import time
 from typing import Any, Awaitable, Callable
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from .adapters.base import TradingAdapter
 from .btc_reference_feed import BtcReferenceProvider
@@ -2148,12 +2148,10 @@ class LiveStrategyRuntime:
             for update in updates
         )
 
-        # Daily-loss persistence is entry-path work, not market-frame work.
-        daily_loss_blocked = (
-            self._daily_loss_blocked()
-            if has_trigger
-            else False
-        )
+        # The daily loss limit is the cash-flow cap below (Friday 2 / Mon-Thu 4
+        # losing trades, resets at midnight). The old fixed $10 realized-loss
+        # gate is gone: it contradicted that cap and its MANUAL_ONLY pause
+        # never reset at midnight.
 
         schedule = self.entry_schedule_status()
         # Losing-trade cap: RAM read (recomputed in the hot-state refresh).
@@ -2171,7 +2169,6 @@ class LiveStrategyRuntime:
             event_ready=event_ready,
             paused=(
                 ram_state["paused"]
-                or daily_loss_blocked
                 or losing_cap_blocked
                 or not schedule["allowed"]
                 or (
@@ -2478,29 +2475,6 @@ class LiveStrategyRuntime:
             )
         except Exception as exc:
             self.last_error = f"BTC_GATE_TIMELINE:{type(exc).__name__}: {exc}"[:500]
-
-    def _daily_loss_blocked(self) -> bool:
-        try:
-            tz = ZoneInfo("Asia/Jerusalem")
-        except ZoneInfoNotFoundError:
-            tz = timezone.utc
-        day_key = datetime.now(tz).date().isoformat()
-        daily = self.base.current_daily_limit(day_key, "Asia/Jerusalem")
-        realized = decimal_value(daily.get("realized_pnl_usd")) or Decimal("0")
-        blocked = realized <= -abs(self.config.max_daily_realized_loss_usd)
-        if blocked:
-            self.base.set_state("canary_armed", "false", "strategy_daily_loss")
-            self.repo.set_pause_entries(
-                True, "strategy_daily_loss", "DAILY_LOSS_LIMIT",
-                owner="MACHINE", auto_recoverable=False,
-            )
-            self.repo.alert(
-                alert_type="RISK",
-                severity="CRITICAL",
-                reason_code="DAILY_LOSS_LIMIT",
-                message="Daily realized loss limit reached; LIVE entries locked",
-            )
-        return blocked
 
     def _eligible_market(self, market: dict[str, Any]) -> bool:
         event_id = str(market.get("event_id") or "")
