@@ -316,3 +316,80 @@ def test_redeemable_with_a_share_mismatch_is_still_a_gap():
         assert strategy.pause_record()["pause_entries"] is True
     finally:
         temp.cleanup()
+
+
+# --- winner redeemed before our poller saw the official result ---------------
+
+import time  # noqa: E402
+
+
+def _ended_event(minutes_ago):
+    start = int(time.time()) - 300 - int(minutes_ago * 60)
+    return f"btc-updown-5m-{start}"
+
+
+def _zero_balance_case(event_id):
+    temp, base, strategy, position = _aged_open_position(event_id, "8.216215")
+    return temp, base, strategy, _VerifiedBalanceAdapter({position["token_id"]: "0"}), position
+
+
+def test_zero_balance_right_after_market_end_does_not_pause_entries():
+    # 11:03 buy, 11:05 market end, 11:05:35 Polymarket's redeemer already paid
+    # the winner (balance 0) while our market row was still unresolved.
+    temp, base, strategy, adapter, position = _zero_balance_case(_ended_event(1))
+    try:
+        result = asyncio.run(ReconciliationWorker(base, adapter, strategy).run_once("test"))
+        assert result["gaps"] == []
+        assert [item["type"] for item in result["awaiting_resolution"]] == [
+            "ended_market_zero_balance_awaiting_resolution"
+        ]
+        assert strategy.pause_record()["pause_entries"] is False
+        assert strategy.position_for_token(position["token_id"])["state"] == "OPEN"
+    finally:
+        temp.cleanup()
+
+
+def test_zero_balance_long_after_market_end_is_still_a_contradiction():
+    temp, base, strategy, adapter, position = _zero_balance_case(_ended_event(40))
+    try:
+        result = asyncio.run(ReconciliationWorker(base, adapter, strategy).run_once("test"))
+        assert [gap["type"] for gap in result["gaps"]] == ["local_position_missing_remote"]
+        assert strategy.pause_record()["pause_cause"] == "RECONCILIATION_CONTRADICTION"
+    finally:
+        temp.cleanup()
+
+
+def test_zero_balance_before_market_end_is_still_a_contradiction():
+    start = int(time.time()) - 60  # market still running
+    temp, base, strategy, adapter, position = _zero_balance_case(f"btc-updown-5m-{start}")
+    try:
+        result = asyncio.run(ReconciliationWorker(base, adapter, strategy).run_once("test"))
+        assert [gap["type"] for gap in result["gaps"]] == ["local_position_missing_remote"]
+        assert strategy.pause_record()["pause_cause"] == "RECONCILIATION_CONTRADICTION"
+    finally:
+        temp.cleanup()
+
+
+def test_resolved_winner_zero_waits_for_redeem_record_inside_window():
+    temp, base, strategy, adapter, position = _winner_zero(_ended_event(2))
+    records = []
+
+    async def lookup(_wallet, _condition_id):
+        return records
+
+    try:
+        strategy.set_pause_entries(False, "operator", "PRECONDITION")
+        worker = ReconciliationWorker(base, adapter, strategy, redemption_activity=lookup)
+        result = _run_twice(worker)  # public REDEEM record not published yet
+        assert result["gaps"] == [], result["gaps"]
+        assert "resolved_winner_authoritative_zero" in [
+            item["type"] for item in result["awaiting_resolution"]
+        ]
+        assert strategy.pause_record()["pause_entries"] is False
+        records.extend(_redeem_activity(position))  # now it is
+        worker._rate_limit_retry_after = 0
+        result = asyncio.run(worker.run_once("test"))
+        assert any(r["type"] == "resolved_winner_public_redemption" for r in result["repairs"])
+        assert strategy.position_for_token(position["token_id"])["state"] == "REDEEMED"
+    finally:
+        temp.cleanup()

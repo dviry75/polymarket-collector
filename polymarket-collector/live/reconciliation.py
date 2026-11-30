@@ -37,6 +37,12 @@ from .trade_window import (
 logger = logging.getLogger(__name__)
 
 POSITION_PROPAGATION_GRACE_SECONDS = 15.0
+# After a held market ends, Polymarket's batch redeem contract can pay a winner
+# (balance -> 0) before our REST poller marks the market resolved (~4 min).
+# Within this window that zero balance is the expected redemption race, not a
+# contradiction; past it the fail-closed gap applies again.
+ENDED_MARKET_REDEMPTION_WINDOW_SECONDS = 30 * 60
+EVENT_DURATION_SECONDS = 300
 
 
 class TransientAccountModeError(RuntimeError):
@@ -130,6 +136,20 @@ def _within_position_propagation_grace(
 
     except (TypeError, ValueError):
         return False
+
+
+def _ended_within_redemption_window(
+    event_id: str | None, *, now: float | None = None
+) -> bool:
+    """True if the 5-minute market ended and the redemption window is open."""
+    try:
+        start = int(str(event_id or "").rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return False
+    since_end = (time.time() if now is None else now) - (
+        start + EVENT_DURATION_SECONDS
+    )
+    return 0 <= since_end <= ENDED_MARKET_REDEMPTION_WINDOW_SECONDS
 
 
 def _within_intent_submission_grace(
@@ -731,6 +751,7 @@ class ReconciliationWorker:
         repairs: list[dict[str, Any]],
         actor: str,
         wallet: str = "",
+        awaiting: list[dict[str, Any]] | None = None,
     ) -> set[str]:
         """Resolve/repair local rows and return tokens handled by scoped logic."""
         handled_tokens: set[str] = set()
@@ -1023,13 +1044,23 @@ class ReconciliationWorker:
                     handled_tokens.add(token_id)
                     self._resolved_zero_observations.pop(token_id, None)
                     continue
-                gaps.append({
+                item = {
                     "type": "resolved_winner_authoritative_zero",
                     "position_id": local["position_id"],
                     "token_id": token_id,
                     "authoritative_balance": "0",
                     "confirmations": observations,
-                })
+                }
+                if (
+                    awaiting is not None
+                    and _ended_within_redemption_window(local.get("event_id"))
+                ):
+                    # Redeemed on-chain; the public REDEEM record can lag a
+                    # little. Retry each pass instead of pausing entries.
+                    awaiting.append(item)
+                    handled_tokens.add(token_id)
+                    continue
+                gaps.append(item)
                 continue
             before_state = str(local.get("state") or "")
             updated = self.strategy_repo.mark_position_resolved(
@@ -1210,6 +1241,8 @@ class ReconciliationWorker:
         # Held positions whose market ended and that Polymarket already marks
         # redeemable, with shares matching: expected while the authoritative
         # resolution propagates. Reported, but not a gap (entries stay open).
+        # Also: an ended market whose winner was already redeemed (balance 0)
+        # before the official result reached us.
         awaiting_resolution: list[dict[str, Any]] = []
         # ENTRY intents deferred this pass because their remote order status
         # is MATCHED/FILLED but no local fill has propagated yet. Populated
@@ -1402,6 +1435,7 @@ class ReconciliationWorker:
                 gaps=gaps,
                 repairs=repairs,
                 actor=actor,
+                awaiting=awaiting_resolution,
                 wallet=(
                     str(identity.get("wallet") or "")
                     if identity.get("status") == "VERIFIED" else ""
@@ -2023,6 +2057,27 @@ class ReconciliationWorker:
                         if cross_check["status"] in {"confirmed_active", "suspect"}:
                             continue
                         authoritative = cross_check.get("balance")
+                        if (
+                            authoritative is not None
+                            and authoritative == 0
+                            and _ended_within_redemption_window(
+                                local.get("event_id")
+                            )
+                        ):
+                            # The market ended and the token balance is an
+                            # authoritative zero: Polymarket's redeem contract
+                            # already paid the winner, before our poller saw
+                            # the official result. Resolution terminalizes it
+                            # within minutes; until then it must not pause
+                            # entries (the daily cap counts it as a loss).
+                            awaiting_resolution.append({
+                                "type": "ended_market_zero_balance_awaiting_resolution",
+                                "position_id": local["position_id"],
+                                "token_id": local["token_id"],
+                                "local_shares": canonical_decimal(remaining),
+                                "cross_check_status": cross_check["status"],
+                            })
+                            continue
                         gaps.append({
                             "type": "local_position_missing_remote",
                             "position_id": local["position_id"],
