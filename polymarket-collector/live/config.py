@@ -173,7 +173,7 @@ class LiveConfig:
     entry_liquidity_deep_capture_max_vwap: Decimal = Decimal("0.60")
     # BTC reference gate (Chainlink BTC/USD via Polymarket RTDS). An extra
     # pre-reservation entry check only; exits never read the BTC feed.
-    btc_feed_provider: str = "rtds"
+    btc_feed_provider: str = "polybolt"
     btc_feed_stall_seconds: float = 10.0
     btc_open_tick_max_offset_ms: int = 2000
     btc_gate_mode: str = "observe"
@@ -363,7 +363,7 @@ class LiveConfig:
             entry_liquidity_deep_capture_max_vwap=_decimal_env(
                 "LIVE_ENTRY_LIQUIDITY_DEEP_CAPTURE_MAX_VWAP", "0.60"
             ),
-            btc_feed_provider=_env("LIVE_BTC_FEED_PROVIDER", "rtds").lower(),
+            btc_feed_provider=_env("LIVE_BTC_FEED_PROVIDER", "polybolt").lower(),
             btc_feed_stall_seconds=float(
                 _env("LIVE_BTC_FEED_STALL_SECONDS", "10") or "10"
             ),

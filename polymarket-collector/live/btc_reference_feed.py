@@ -1,4 +1,4 @@
-"""BTC/USD reference price feed (Chainlink via Polymarket RTDS).
+"""BTC/USD reference price feed (Chainlink via Polymarket PolyBolt; RTDS legacy).
 
 The feed runs as its own asyncio task. Per tick it only parses the message
 and updates in-memory state; it never touches the database. Every read API
@@ -533,30 +533,267 @@ class RtdsChainlinkProvider(BtcReferenceProvider):
             self.connected = False
 
 
-class PolyBoltProvider(BtcReferenceProvider):
-    """Placeholder for wss://ws-live-v2.polymarket.com (price.crypto).
+POLYBOLT_URL = "wss://ws-live-v2.polymarket.com/ws"
+POLYBOLT_SPOT_CHANNEL = "price.crypto"
+POLYBOLT_TWAP_CHANNEL = "price.crypto.twap"
+POLYBOLT_SYMBOL = "btcusd"
+POLYBOLT_PROVIDER = "chainlink"
+POLYBOLT_AUTH_TIMEOUT_SECONDS = 10.0
+# PolyBolt sends full_accuracy_value as an exact decimal string (no 1e18
+# scaling); it must agree with the float ``value`` to the cent.
+POLYBOLT_VALUE_TOLERANCE = Decimal("0.01")
 
-    Not implemented: the endpoint answered HTTP 503 during discovery, so its
-    message format is unverified. It never produces ticks, which keeps an
-    enforcing gate closed if it is selected by mistake.
+
+def polybolt_subscribe_message() -> str:
+    """Chainlink BTC/USD spot and 60 s TWAP (the resolution source)."""
+    return json.dumps(
+        {
+            "op": "subscribe",
+            "rid": "s1",
+            "subscriptions": [
+                {
+                    "channel": POLYBOLT_SPOT_CHANNEL,
+                    "filter": {"symbol": POLYBOLT_SYMBOL, "provider": POLYBOLT_PROVIDER},
+                },
+                {
+                    "channel": POLYBOLT_TWAP_CHANNEL,
+                    "filter": {
+                        "symbol": POLYBOLT_SYMBOL,
+                        "window_seconds": 60,
+                        "provider": POLYBOLT_PROVIDER,
+                    },
+                },
+            ],
+        },
+        separators=(",", ":"),
+    )
+
+
+def polybolt_auth_message(credentials: dict[str, str]) -> str:
+    frame: dict[str, Any] = {
+        "op": "auth",
+        "rid": "a1",
+        "auth": {
+            "apiKey": credentials["apiKey"],
+            "secret": credentials["secret"],
+            "passphrase": credentials["passphrase"],
+        },
+    }
+    if credentials.get("chainlink_api_key"):
+        frame["chainlink_api_key"] = credentials["chainlink_api_key"]
+    return json.dumps(frame, separators=(",", ":"))
+
+
+def _polybolt_price(item: dict[str, Any]) -> tuple[Decimal | None, bool]:
+    value = _decimal(item.get("value"))
+    full = item.get("full_accuracy_value")
+    if full in (None, ""):
+        return value, False
+    exact = _decimal(full)
+    if exact is None:
+        return value, True
+    if value is not None and abs(exact - value) > POLYBOLT_VALUE_TOLERANCE:
+        return value, True
+    return exact, False
+
+
+def parse_polybolt_message(raw: Any) -> dict[str, Any]:
+    """Parse one PolyBolt frame into the same shape as parse_rtds_message.
+
+    Control frames (authed/subscribed/error/pong) come back as
+    ``kind="control"`` with ``op`` and ``code``.
+    """
+    result: dict[str, Any] = {
+        "kind": "ignore", "stream": "spot", "ticks": [], "precision_mismatch": 0,
+    }
+    if not raw or not isinstance(raw, (str, bytes)):
+        return result
+    try:
+        message = json.loads(raw, parse_float=Decimal)
+    except ValueError:
+        return result
+    if not isinstance(message, dict):
+        return result
+    if message.get("op"):
+        result.update(
+            kind="control", op=str(message.get("op")),
+            code=str(message.get("code") or ""), channel=str(message.get("channel") or ""),
+            provider=str(message.get("provider") or ""),
+        )
+        return result
+    channel = message.get("channel")
+    if channel == POLYBOLT_TWAP_CHANNEL:
+        stream = "twap"
+    elif channel == POLYBOLT_SPOT_CHANNEL:
+        stream = "spot"
+    else:
+        return result
+    payload = message.get("payload")
+    if not isinstance(payload, dict):
+        return result
+    symbol = str(payload.get("symbol") or "").lower()
+    if symbol and symbol != POLYBOLT_SYMBOL:
+        return result
+    source = str(payload.get("source") or "").lower()
+    if source and source != POLYBOLT_PROVIDER:
+        # A provider fallback (pyth/binance) is not the resolution source.
+        return result
+    result["stream"] = stream
+    if message.get("snapshot") is True or isinstance(payload.get("data"), list):
+        ticks = []
+        mismatches = 0
+        for item in payload.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            price, mismatch = _polybolt_price(item)
+            ts = item.get("timestamp")
+            if price is None or not isinstance(ts, int):
+                continue
+            mismatches += int(mismatch)
+            ticks.append((ts, price))
+        result.update(kind="snapshot", ticks=ticks, precision_mismatch=mismatches)
+        return result
+    price, mismatch = _polybolt_price(payload)
+    ts = payload.get("timestamp")
+    if price is None or not isinstance(ts, int):
+        return result
+    result.update(kind="update", ticks=[(ts, price)], precision_mismatch=int(mismatch))
+    return result
+
+
+def env_polybolt_credentials() -> dict[str, str] | None:
+    """The trader's own CLOB API credentials (+ optional Chainlink key)."""
+    import os
+
+    values = {
+        "apiKey": (os.getenv("POLYMARKET_API_KEY") or "").strip(),
+        "secret": (os.getenv("POLYMARKET_API_SECRET") or "").strip(),
+        "passphrase": (os.getenv("POLYMARKET_API_PASSPHRASE") or "").strip(),
+    }
+    if not all(values.values()):
+        return None
+    chainlink = (os.getenv("POLYBOLT_CHAINLINK_API_KEY") or "").strip()
+    if chainlink:
+        values["chainlink_api_key"] = chainlink
+    return values
+
+
+class PolyBoltError(RuntimeError):
+    pass
+
+
+class PolyBoltProvider(RtdsChainlinkProvider):
+    """Polymarket PolyBolt (replaced RTDS price topics on 2026-11-30).
+
+    Channels price.crypto and price.crypto.twap (60 s), btcusd, provider
+    pinned to chainlink. Requires the trader's CLOB API credentials; the
+    server pings every 25 s and the websockets library answers. Reconnect,
+    backoff and the spot stall watchdog are inherited from the RTDS provider.
     """
 
     name = "polybolt"
 
-    async def run(self, stop: asyncio.Event) -> None:
-        self.last_error = "NOT_IMPLEMENTED"
-        self.running = True
-        try:
-            await stop.wait()
-        finally:
-            self.running = False
+    def __init__(
+        self,
+        *,
+        url: str = POLYBOLT_URL,
+        credentials: Callable[[], dict[str, str] | None] | None = None,
+        **kwargs: Any,
+    ):
+        super().__init__(url=url, **kwargs)
+        self._credentials = credentials or env_polybolt_credentials
+        self.provider_ack: dict[str, str] = {}
+
+    def _open(self) -> Any:
+        if self._connect is not None:
+            return self._connect(self.url)
+        import websockets
+
+        return websockets.connect(
+            self.url, open_timeout=10, close_timeout=2, max_size=2 ** 20,
+        )
+
+    def handle_raw(self, raw: Any) -> int:
+        parsed = parse_polybolt_message(raw)
+        if parsed["kind"] in ("ignore", "control"):
+            return 0
+        received = self.now_ms()
+        twap = parsed["stream"] == "twap"
+        state = self.twap_state if twap else self.state
+        state.precision_mismatches += parsed["precision_mismatch"]
+        snapshot = parsed["kind"] == "snapshot"
+        added = 0
+        for ts_ms, price in parsed["ticks"]:
+            if state.ingest(ts_ms, price, received_ms=received, from_snapshot=snapshot):
+                added += 0 if snapshot or twap else 1
+        return added
+
+    async def _authenticate(self, ws: Any) -> None:
+        credentials = self._credentials()
+        if not credentials:
+            raise PolyBoltError("CREDENTIALS_MISSING")
+        await ws.send(polybolt_auth_message(credentials))
+        deadline = time.monotonic() + POLYBOLT_AUTH_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PolyBoltError("AUTH_TIMEOUT")
+            raw = await asyncio.wait_for(ws.recv(), remaining)
+            parsed = parse_polybolt_message(raw)
+            if parsed["kind"] != "control":
+                continue
+            if parsed["op"] == "authed":
+                return
+            if parsed["op"] == "error":
+                raise PolyBoltError(f"AUTH_{parsed['code'] or 'ERROR'}")
+
+    async def _session(self, stop: asyncio.Event) -> bool:
+        got_tick = False
+        async with self._open() as ws:
+            await self._authenticate(ws)
+            self.connected = True
+            await ws.send(polybolt_subscribe_message())
+            last_progress = time.monotonic()
+            while not stop.is_set():
+                now = time.monotonic()
+                if now - last_progress > self.stall_seconds:
+                    self.stalls += 1
+                    self.state.note_stall()
+                    self.last_error = "STALL"
+                    self._logger.warning(
+                        "BTC_FEED_STALL provider=%s silent_s=%.1f", self.name, now - last_progress,
+                    )
+                    return got_tick
+                timeout = max(0.05, min(self.stall_seconds - (now - last_progress), 1.0))
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout)
+                except asyncio.TimeoutError:
+                    continue
+                parsed = parse_polybolt_message(raw)
+                if parsed["kind"] == "control":
+                    if parsed["op"] == "subscribed":
+                        self.provider_ack[parsed["channel"]] = parsed["provider"]
+                    elif parsed["op"] == "error":
+                        # Subscription refused (bad filter, provider, key):
+                        # surface it and reconnect with backoff.
+                        raise PolyBoltError(
+                            f"{parsed['channel'] or 'frame'}:{parsed['code'] or 'ERROR'}"
+                        )
+                    continue
+                if self.handle_raw(raw):
+                    got_tick = True
+                    last_progress = time.monotonic()
+        return got_tick
 
 
 def build_btc_reference_provider(config: Any) -> BtcReferenceProvider:
-    provider = str(getattr(config, "btc_feed_provider", "rtds") or "rtds").lower()
+    provider = str(getattr(config, "btc_feed_provider", "polybolt") or "polybolt").lower()
     offset = int(getattr(config, "btc_open_tick_max_offset_ms", 2000))
     if provider == "polybolt":
-        return PolyBoltProvider(open_tick_max_offset_ms=offset)
+        return PolyBoltProvider(
+            stall_seconds=float(getattr(config, "btc_feed_stall_seconds", 10)),
+            open_tick_max_offset_ms=offset,
+        )
     return RtdsChainlinkProvider(
         stall_seconds=float(getattr(config, "btc_feed_stall_seconds", 10)),
         open_tick_max_offset_ms=offset,
