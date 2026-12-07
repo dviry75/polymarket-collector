@@ -281,6 +281,9 @@ class LiveStrategyRuntime:
         self._market_provider: Callable[[str], dict[str, Any] | None] | None = None
         self._logger = logging.getLogger(__name__)
         self._entry_trigger_log_state: dict[tuple[str, str], str] = {}
+        # Closed-hours shadow of the 0.74 decision (log only, RAM only).
+        self._offhours_log_state: dict[tuple[str, str], str] = {}
+        self._offhours_entered: dict[str, str] = {}
 
         self._hot_state_task: asyncio.Task[Any] | None = None
         # Daily cash-flow cap, kept in RAM. Recomputed off the hot path (in the
@@ -1914,10 +1917,104 @@ class LiveStrategyRuntime:
                     event_id, outcome, reason, update.get("outcome"),
                     readiness.get("reason") or "NOT_READY",
                 )
+            if not schedule["allowed"]:
+                self._log_offhours_entry(
+                    market=market, event_id=event_id, updates=updates,
+                    triggers=triggers, readiness=readiness,
+                    ram_state=ram_state, schedule=schedule,
+                )
             self._note_btc_shadow(
                 market=market, event_id=event_id, triggers=triggers,
                 schedule=schedule, ram_state=ram_state,
             )
+
+    def _log_offhours_entry(
+        self,
+        *,
+        market: dict[str, Any],
+        event_id: str,
+        updates: list[dict[str, Any]],
+        triggers: list[dict[str, Any]],
+        readiness: dict[str, Any],
+        ram_state: dict[str, Any],
+        schedule: dict[str, Any],
+    ) -> None:
+        """Closed hours only: log what the entry decision would have been.
+
+        Same gates as a real entry (pause, daily cap, data readiness, entry
+        window, final minute, exposure, BTC gate), with the schedule left
+        out. One shadow entry per event, like the real event lock. Log and
+        RAM only: it never places an order, never writes SQLite and never
+        feeds back into a trading decision.
+        """
+        try:
+            observed_at = datetime.now(timezone.utc)
+            yes_token = str(market.get("yes_token_id") or "")
+            no_token = str(market.get("no_token_id") or "")
+            paused = (
+                ram_state["paused"]
+                or not self._losing_cap_status_ram()["allowed"]
+                or (
+                    self.config.execution_mode == "REAL_TRADING"
+                    and not self.config.continuous_trading_enabled
+                    and not ram_state["canary_armed"]
+                )
+            )
+            decision = choose_entry(
+                updates=updates,
+                yes_token_id=yes_token,
+                no_token_id=no_token,
+                event_ready=bool(readiness.get("ready")),
+                paused=paused,
+                event_locked=event_id in self._offhours_entered,
+                active_exposure=ram_state["active_exposure"],
+                observed_at=observed_at,
+                event_id=event_id,
+                policy=self.policy,
+            )
+            reason = decision.reason
+            if reason == "MARKET_DATA_NOT_READY":
+                reason = str(readiness.get("reason") or reason)
+            allowed = decision.allowed
+            btc_reason = "-"
+            btc_delta = "-"
+            btc = self._btc
+            if allowed and btc is not None and btc.mode != "off":
+                evaluation = btc.evaluate(
+                    market=market, side=decision.side, token_id=decision.token_id,
+                )
+                gate = evaluation["decision"]
+                btc_reason = str(gate.reason)
+                if gate.directional_delta_usd is not None:
+                    btc_delta = f"{gate.directional_delta_usd:.2f}"
+                if btc.blocks(evaluation):
+                    allowed = False
+                    reason = btc_reason
+            if allowed:
+                if len(self._offhours_entered) > 512:
+                    self._offhours_entered.clear()
+                self._offhours_entered[event_id] = str(decision.side)
+            remaining = remaining_seconds(event_id, observed_at)
+            outcome = "WOULD_ENTER" if allowed else "BLOCKED"
+            if len(self._offhours_log_state) > 2048:
+                self._offhours_log_state.clear()
+            for update in triggers:
+                token_id = str(update.get("asset_id") or "")
+                state = f"{outcome}:{reason}"
+                key = (event_id, token_id)
+                if self._offhours_log_state.get(key) == state:
+                    continue
+                self._offhours_log_state[key] = state
+                self._logger.warning(
+                    "ENTRY_074_OFFHOURS event=%s outcome=%s reason=%s side=%s "
+                    "readiness=%s btc=%s btc_delta=%s remaining_s=%s closed=%s",
+                    event_id, outcome, reason, update.get("outcome"),
+                    readiness.get("reason") or "NOT_READY", btc_reason, btc_delta,
+                    f"{remaining:.0f}" if remaining is not None else "-",
+                    schedule.get("inactive_cause") or "-",
+                )
+        except Exception as exc:
+            self.last_error = f"OFFHOURS_SHADOW:{type(exc).__name__}: {exc}"[:500]
 
     def _note_btc_shadow(
         self,
