@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from .config import LiveConfig
 from .recovery_policy import PauseState, ReleasePolicy, recovery_policy
+from .reconciliation import _within_intent_submission_grace
 from .repository import LiveRepository, now_iso
 from .strategy_repository import StrategyRepository
 
@@ -95,6 +96,27 @@ class EntryReleaseEvaluator:
         self.strategy_repo = strategy_repo
         self.market_ws = market_ws
         self.user_ws = user_ws
+
+    def _own_submission_in_flight(self, intent: dict[str, Any]) -> bool:
+        """True for an order this process is sending right now.
+
+        Between reserving an intent and recording the CLOB answer (about a
+        quarter of a second) the intent is RESERVED/SUBMITTING with no
+        remote order id. That is the bot's own submission, not a gap: counting
+        it paused entries and the pre-post guard then refused the very order
+        being sent. Only an intent this process reserved (in-memory set, empty
+        after a restart) and only within the reconciliation submission grace
+        is excused; anything older or unknown still blocks.
+        """
+        state = str(intent.get("state") or "").upper()
+        if state not in {"RESERVED", "SUBMITTING"} or intent.get("remote_order_id"):
+            return False
+        intent_id = str(intent.get("intent_id") or "")
+        if not intent_id or not self.strategy_repo.intent_submission_inflight(intent_id):
+            return False
+        return _within_intent_submission_grace(
+            str(intent.get("created_at") or "")
+        )
 
     @staticmethod
     def _add(
@@ -301,7 +323,16 @@ class EntryReleaseEvaluator:
                     "heartbeat",
                 )
 
-        unresolved = self.strategy_repo.entry_blocking_intents()
+        blocking = self.strategy_repo.entry_blocking_intents()
+        unresolved = [
+            intent for intent in blocking
+            if not self._own_submission_in_flight(intent)
+        ]
+        evidence["submissions_in_flight"] = [
+            str(intent.get("intent_id") or "")
+            for intent in blocking
+            if intent not in unresolved
+        ]
         if unresolved:
             self._add(
                 blockers, "UNRESOLVED_INTENT", "financial_state",
