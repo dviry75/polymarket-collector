@@ -4438,6 +4438,158 @@ class StrategyRepository:
         )
         return evidence
 
+    def resolve_rejected_entry_without_remote_id(
+        self,
+        intent_id: str,
+        *,
+        authoritative_balance: Decimal,
+        identity_verified: bool,
+        matching_open_orders: int,
+        matching_trades: int,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Close an ENTRY the CLOB refused (HTTP rejection, no order id).
+
+        The adapter records any SDK exception as UNKNOWN, so a plain
+        rejection (e.g. an invalid signature) leaves the intent in
+        RECONCILIATION_REQUIRED forever and entries stay paused. This accepts
+        only that exact shape, and only when authenticated remote evidence
+        shows nothing happened on the token: zero balance, no open order and
+        no trade. The intent then closes as a zero fill, the same way the
+        runtime closes any entry that bought nothing.
+        """
+        if not identity_verified:
+            raise RuntimeError("remote identity is not verified")
+        if matching_open_orders != 0:
+            raise RuntimeError("matching remote order still exists")
+        if matching_trades != 0:
+            raise RuntimeError("matching remote trade exists")
+        if authoritative_balance != 0:
+            raise RuntimeError("authoritative token balance is not zero")
+
+        reason = "OPERATOR_VERIFIED_REJECTED_ENTRY"
+        ts = now_iso()
+        with self.base.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM live_strategy_intents WHERE intent_id=?",
+                (intent_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                raise KeyError(intent_id)
+            attempt = conn.execute(
+                """
+                SELECT result_status,success,exception_type,remote_order_id
+                FROM live_order_attempts
+                WHERE intent_id=? AND operation='CREATE_ORDER' AND phase='RESULT'
+                ORDER BY occurred_at DESC LIMIT 1
+                """,
+                (intent_id,),
+            ).fetchone()
+            fill_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM live_strategy_fills WHERE intent_id=?",
+                    (intent_id,),
+                ).fetchone()[0]
+                or 0
+            )
+            failures: list[str] = []
+            if str(row["state"] or "").upper() != "RECONCILIATION_REQUIRED":
+                failures.append("intent is not RECONCILIATION_REQUIRED")
+            if str(row["action"] or "").upper() != "ENTRY":
+                failures.append("intent is not ENTRY")
+            if str(row["purpose"] or "").upper() != "ENTRY":
+                failures.append("intent purpose is not ENTRY")
+            if row["remote_order_id"]:
+                failures.append("intent already has remote_order_id")
+            if row["position_id"]:
+                failures.append("intent is linked to a position")
+            if (decimal_value(row["filled_shares_text"]) or Decimal("0")) != 0:
+                failures.append("intent has local filled shares")
+            if fill_count != 0:
+                failures.append("intent has durable fills")
+            if attempt is None:
+                failures.append("no CREATE_ORDER result recorded")
+            else:
+                if str(attempt["exception_type"] or "") != "RequestRejectedError":
+                    failures.append("latest CREATE_ORDER was not an HTTP rejection")
+                if attempt["success"] not in {None, 0}:
+                    failures.append("latest CREATE_ORDER is marked successful")
+                if attempt["remote_order_id"]:
+                    failures.append("latest CREATE_ORDER returned an order id")
+            if failures:
+                conn.rollback()
+                raise RuntimeError("; ".join(failures))
+            before = {
+                "intent_state": str(row["state"]),
+                "reason_code": str(row["reason_code"] or ""),
+                "exception_type": str(attempt["exception_type"]),
+            }
+            conn.execute(
+                """
+                UPDATE live_strategy_intents
+                SET state='ZERO_FILL',reason_code=?,final_at=?,updated_at=?
+                WHERE intent_id=? AND state='RECONCILIATION_REQUIRED'
+                """,
+                (reason, ts, ts, intent_id),
+            )
+            conn.execute(
+                "UPDATE live_event_states SET status='ENTRY_ZERO_FILL',updated_at=? "
+                "WHERE event_id=? AND entry_intent_id=?",
+                (ts, str(row["event_id"]), intent_id),
+            )
+            conn.execute(
+                """
+                UPDATE live_strategy_deals SET state='CLOSED',final_reason=?,
+                    closed_at=COALESCE(closed_at,?),updated_at=?
+                WHERE entry_intent_id=? AND COALESCE(position_id,'')=''
+                """,
+                (reason, ts, ts, intent_id),
+            )
+            updated = conn.execute(
+                "SELECT state FROM live_strategy_intents WHERE intent_id=?",
+                (intent_id,),
+            ).fetchone()
+            if updated is None or str(updated["state"]) != "ZERO_FILL":
+                conn.rollback()
+                raise RuntimeError("recovery postcondition failed")
+            conn.commit()
+
+        evidence = {
+            "intent_id": intent_id,
+            "identity_verified": identity_verified,
+            "authoritative_balance": canonical_decimal(authoritative_balance),
+            "matching_open_orders": matching_open_orders,
+            "matching_trades": matching_trades,
+            "before": before,
+            "after": {"intent_state": "ZERO_FILL"},
+        }
+        self.base.audit(
+            actor, "resolve_rejected_entry", "ok", reason, evidence,
+        )
+        self.timeline(
+            severity="WARNING",
+            category="RECONCILIATION",
+            component="operator_recovery",
+            source=actor,
+            event_id=str(row["event_id"]),
+            condition_id=str(row["condition_id"]),
+            token_id=str(row["token_id"]),
+            side="BUY",
+            intent_id=intent_id,
+            requested_action="RESOLVE_REJECTED_ENTRY",
+            reason_code=reason,
+            previous_state="RECONCILIATION_REQUIRED",
+            new_state="ZERO_FILL",
+            result_status="VERIFIED",
+            requested_shares_text=str(row["requested_shares_text"] or "0"),
+            filled_shares_text="0",
+            remaining_shares_text="0",
+            parameters_json=evidence,
+        )
+        return evidence
+
     def cancel_tp(self, position_id: str, reason: str) -> dict[str, Any] | None:
         ts = now_iso()
         with self.base.connect() as conn:

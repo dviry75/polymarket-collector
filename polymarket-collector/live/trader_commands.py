@@ -240,6 +240,59 @@ class TraderCommandHandler:
                 "recovery": recovery,
                 "reconciliation": reconciliation_result,
             })
+        if command == "RESOLVE_REJECTED_ENTRY":
+            intent_id = str(payload.get("intent_id") or "")
+            intent = strategy_repo.intent(intent_id)
+            if not intent:
+                raise KeyError(intent_id)
+            token_id = str(intent.get("token_id") or "")
+            condition_id = str(intent.get("condition_id") or "")
+            if not token_id or not condition_id:
+                raise RuntimeError("intent lacks token/condition identity")
+
+            identity = (
+                await adapter.identity_preflight()
+                if hasattr(adapter, "identity_preflight")
+                else {"status": "MOCK"}
+            )
+            open_orders = await adapter.get_open_orders()
+            trades = await adapter.get_trades()
+            balance = await authoritative_token_balance(adapter, token_id)
+            if balance is None:
+                raise RuntimeError("authoritative conditional balance unavailable")
+            matching_open_orders = [
+                order for order in open_orders
+                if (
+                    str(order.get("token_id") or "") == token_id
+                    or str(order.get("condition_id") or "") == condition_id
+                )
+            ]
+            matching_trades = [
+                trade for trade in trades
+                if (
+                    str(trade.get("token_id") or "") == token_id
+                    or str(trade.get("condition_id") or "") == condition_id
+                )
+            ]
+            recovery = strategy_repo.resolve_rejected_entry_without_remote_id(
+                intent_id,
+                authoritative_balance=balance,
+                identity_verified=str(identity.get("status") or "").upper()
+                in {"VERIFIED", "MOCK"},
+                matching_open_orders=len(matching_open_orders),
+                matching_trades=len(matching_trades),
+                actor=str(payload.get("actor") or "operator"),
+            )
+            reconciliation_result = await reconciliation_coordinator().request(
+                actor="operator:rejected_entry_recovery",
+                evidence_changed=True,
+                force=True,
+            )
+            return sanitize({
+                "ok": reconciliation_result.get("status") == "ok",
+                "recovery": recovery,
+                "reconciliation": reconciliation_result,
+            })
         if command == "RESOLVE_UNKNOWN_REDEEMED_ENTRY":
             intent_id = str(payload.get("intent_id") or "")
             intent = strategy_repo.intent(intent_id)
