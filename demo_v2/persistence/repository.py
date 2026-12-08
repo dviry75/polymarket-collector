@@ -59,36 +59,44 @@ class DemoRepository:
         with self.database.connect() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM demo_v2_definitions ORDER BY id")]
 
-    def upsert_instance(self, instance: MarketInstance, metadata: dict | None = None) -> None:
+    def upsert_instances(self, entries) -> None:
+        """One atomic discovery cycle; one writer RPC and one engine refresh."""
+        with self.database.transaction() as conn:
+            for instance, metadata in entries:
+                self.upsert_instance(instance, metadata, conn=conn)
+
+    def upsert_instance(self, instance: MarketInstance, metadata: dict | None = None, *, conn=None) -> None:
         if not instance.verified or not instance.external_id or not instance.metadata_source or instance.discovered_at is None:
             raise ValueError("market instance requires verified identity and provenance")
         metadata={**(metadata or {}),"protocol_version":instance.protocol_version,"_verified_definition":{"family_id":instance.definition.family_id,
             "provenance":instance.definition.provenance}}
-        with self.database.transaction() as conn:
-            if instance.definition.family_id:
-                conn.execute("UPDATE demo_v2_definitions SET family_id=?,provenance_json=? WHERE id=?",(
-                    instance.definition.family_id,dump({"source":instance.definition.provenance,"provider_verified":True}),instance.definition.key))
-            existing = conn.execute("SELECT * FROM demo_v2_instances WHERE id=?", (instance.instance_id,)).fetchone()
-            identities = (instance.definition.key, instance.external_id, instance.condition_id, instance.up_token_id,
-                          instance.down_token_id, utc(instance.starts_at), utc(instance.ends_at))
-            if existing:
-                stored = tuple(existing[key] for key in ("definition_id", "external_id", "condition_id", "up_token_id", "down_token_id", "starts_at", "ends_at"))
-                stored_protocol=json.loads(existing["metadata_json"]).get("protocol_version", "v1")
-                if stored != identities or stored_protocol != instance.protocol_version:
-                    raise ValueError("immutable market identity changed")
-            else:
-                collision = conn.execute("SELECT id FROM demo_v2_instances WHERE up_token_id IN (?,?) OR down_token_id IN (?,?)",
-                                         (instance.up_token_id, instance.down_token_id)*2).fetchone()
-                if collision:
-                    raise ValueError("token is already bound to another instance")
-                conn.execute("""INSERT INTO demo_v2_instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
-                    instance.instance_id, *identities[:5], instance.slug, *identities[5:],
-                    utc(instance.discovered_at), instance.metadata_source, 1, instance.status,
-                    "PENDING", None, "{}", dump(metadata or {}),
-                ))
-            conn.execute("UPDATE demo_v2_instances SET metadata_json=? WHERE id=?", (dump(metadata or {}), instance.instance_id))
-            conn.execute("UPDATE demo_v2_instances SET status=?,discovered_at=? WHERE id=? AND resolution_status='PENDING'",
-                         (instance.status,utc(instance.discovered_at),instance.instance_id))
+        if conn is None:
+            with self.database.transaction() as connection:
+                return self.upsert_instance(instance, metadata, conn=connection)
+        if instance.definition.family_id:
+            conn.execute("UPDATE demo_v2_definitions SET family_id=?,provenance_json=? WHERE id=?",(
+                instance.definition.family_id,dump({"source":instance.definition.provenance,"provider_verified":True}),instance.definition.key))
+        existing = conn.execute("SELECT * FROM demo_v2_instances WHERE id=?", (instance.instance_id,)).fetchone()
+        identities = (instance.definition.key, instance.external_id, instance.condition_id, instance.up_token_id,
+                      instance.down_token_id, utc(instance.starts_at), utc(instance.ends_at))
+        if existing:
+            stored = tuple(existing[key] for key in ("definition_id", "external_id", "condition_id", "up_token_id", "down_token_id", "starts_at", "ends_at"))
+            stored_protocol=json.loads(existing["metadata_json"]).get("protocol_version", "v1")
+            if stored != identities or stored_protocol != instance.protocol_version:
+                raise ValueError("immutable market identity changed")
+        else:
+            collision = conn.execute("SELECT id FROM demo_v2_instances WHERE up_token_id IN (?,?) OR down_token_id IN (?,?)",
+                                     (instance.up_token_id, instance.down_token_id)*2).fetchone()
+            if collision:
+                raise ValueError("token is already bound to another instance")
+            conn.execute("""INSERT INTO demo_v2_instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                instance.instance_id, *identities[:5], instance.slug, *identities[5:],
+                utc(instance.discovered_at), instance.metadata_source, 1, instance.status,
+                "PENDING", None, "{}", dump(metadata or {}),
+            ))
+        conn.execute("UPDATE demo_v2_instances SET metadata_json=? WHERE id=?", (dump(metadata or {}), instance.instance_id))
+        conn.execute("UPDATE demo_v2_instances SET status=?,discovered_at=? WHERE id=? AND resolution_status='PENDING'",
+                     (instance.status,utc(instance.discovered_at),instance.instance_id))
 
     def instances(self) -> list[dict]:
         with self.database.connect() as conn:

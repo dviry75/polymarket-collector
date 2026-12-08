@@ -131,3 +131,20 @@ not a postdeployment financial action. Never force a trigger or replay downtime.
   operator. No recipient/private mail configuration was changed.
 - After approval, rollover/first new entry/first new financial resolution remain
   mandatory runtime checks, distinct from the read-only predeployment probe.
+
+## Full-catalog discovery cost
+
+With V2 enabled all21 families return current/future instances. The old runtime
+sent one writer command per instance; each command refreshed every active engine
+and serialized the entire historical count projection. On the retained history,
+26,216 counts serialize to2.83MB (read27ms, pickle11ms in a read-only probe), before
+multiple engine refreshes and commit I/O. Repeating this for the full discovery
+cycle can exceed the unchanged1-second decision queue guard.
+
+Discovery now sends one explicit upsert_instances command. All existing market
+identity/protocol/collision checks run in one atomic DB transaction, followed by
+one normal owner refresh/projection. A failed identity rolls the entire cycle
+back. Public WS/order books, freshness limits, stability, rules, fees and engine
+observation/financial semantics are unchanged. Temporary-DB tests cover21 families
+in one RPC and rollback on conflicting immutable identity. Deployment must still
+use an immutable committed release and retain current financial history.

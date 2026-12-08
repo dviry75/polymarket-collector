@@ -133,8 +133,9 @@ class DemoRuntime:
             now = self.clock()
             current = current_instances(found,now)
             metadata = getattr(provider,"metadata",{})
+            if found:
+                await self.command("upsert_instances", [(instance, metadata.get(instance.instance_id, {})) for instance in found])
             for instance in found:
-                await self.command("upsert_instance",instance,metadata.get(instance.instance_id,{}))
                 self.instances[instance.instance_id] = instance
                 self.metadata[instance.instance_id] = metadata.get(instance.instance_id,{})
             self.current = {key:value.instance_id for key,value in current.items()}

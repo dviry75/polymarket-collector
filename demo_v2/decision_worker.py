@@ -152,7 +152,7 @@ class CachedEngine(DemoEngine):
 
 
 # Explicit command surface: no arbitrary object/method execution over IPC.
-COMMANDS={"create_rule","update_rule","upsert_instance","resolve","reset","incident","next_generation"}
+COMMANDS={"create_rule","update_rule","upsert_instance","upsert_instances","resolve","reset","incident","next_generation"}
 
 
 class DecisionOwner:
