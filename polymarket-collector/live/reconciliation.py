@@ -235,6 +235,12 @@ class ReconciliationWorker:
         self._gap_backoff = GapBackoffTracker()
         self._missing_position_suspects: dict[str, float] = {}
         self._resolved_zero_observations: dict[str, int] = {}
+        # Closed losing DUST rows whose worthless residue was already read once
+        # from the authoritative balance endpoint in this process. A resolved
+        # loser cannot be sold or redeemed, so re-reading it every pass only
+        # spends the CLOB rate limit (hundreds of calls per pass) and turns
+        # 429s into entry pauses.
+        self._terminal_dust_confirmed: set[str] = set()
         self._exit_repair_observations: dict[
             str, tuple[tuple[str, ...], int, float]
         ] = {}
@@ -743,6 +749,30 @@ class ReconciliationWorker:
         )
         return repair
 
+    def _is_confirmed_terminal_dust(
+        self, local: dict[str, Any], winner_token: str
+    ) -> bool:
+        """True for a closed losing DUST row already verified terminal.
+
+        The row must still look exactly as it did when the authoritative
+        balance confirmed it: DUST, closed, nothing sellable, on the losing
+        side. Any change sends it back through the full balance check.
+        """
+        position_id = str(local.get("position_id") or "")
+        if not position_id or position_id not in self._terminal_dust_confirmed:
+            return False
+        still_terminal = (
+            str(local.get("state") or "").upper() == "DUST"
+            and bool(local.get("closed_at"))
+            and (decimal_value(local.get("sellable_shares_text")) or Decimal("0")) <= 0
+            and not str(local.get("active_exit_intent_id") or "")
+            and not str(local.get("tp_intent_id") or "")
+            and str(local.get("token_id") or "") != winner_token
+        )
+        if not still_terminal:
+            self._terminal_dust_confirmed.discard(position_id)
+        return still_terminal
+
     async def _reconcile_resolved_local_positions(
         self,
         *,
@@ -780,6 +810,10 @@ class ReconciliationWorker:
                     "position_id": local.get("position_id"),
                     "condition_id": local.get("condition_id"),
                 })
+                continue
+
+            if self._is_confirmed_terminal_dust(local, winner_token):
+                handled_tokens.add(token_id)
                 continue
 
             linked_intent_id = str(
@@ -902,6 +936,9 @@ class ReconciliationWorker:
                         and observed < min_order
                     )
                     if terminal_dust:
+                        self._terminal_dust_confirmed.add(
+                            str(local.get("position_id") or "")
+                        )
                         handled_tokens.add(token_id)
                         continue
                     if local_state == "EXITING":
