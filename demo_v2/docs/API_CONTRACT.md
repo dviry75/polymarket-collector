@@ -167,3 +167,13 @@ or after the boundary. TP and official resolution do not wait.
 remains false by default. The selected duration is immutable per entry version;
 all boundary, freshness, concurrent-position and no-backfill semantics above
 apply to the chosen duration. UI shows seconds beside the SL field.
+
+## Public protocol compatibility — 8 December2026
+
+Market instances expose protocol_version (v1/v2); it is persisted in existing
+metadata_json and legacy records default to v1. Discovery/official resolution
+select the protocol-specific IDs/status; unknown versions, malformed IDs and
+identity mismatch have explicit health/incident codes. See PROTOCOL_V2_RELEASE.md.
+Authenticated pipeline.activity exposes cached no-market and eligible-time-without-
+entry timers and idle rule IDs. These diagnostic warnings never change entry
+policy. entries_allowed retains its documented global-prerequisites semantics.

@@ -134,11 +134,11 @@ def test_ambiguous_series_identity_is_never_last_row_wins():
     ({"feesEnabled":True,"feeSchedule":{"rate":"0","exponent":1}},FeeState.UNSUPPORTED),
     ({"feesEnabled":True,"feeSchedule":{"rate":"0.02","exponent":2}},FeeState.UNSUPPORTED)])
 def test_public_fee_states_never_promote_incomplete_zero(market,metadata,state):
-    market=replace(market,up_token_id="11",down_token_id="22")
+    market=replace(market,up_token_id=str((1<<40)+11),down_token_id=str((1<<40)+22))
     class HTTP:
         async def get(self,path):
             return {"id":market.external_id,"conditionId":market.condition_id,"outcomes":["Up","Down"],
-                "clobTokenIds":["11","22"],**metadata}
+                "clobTokenIds":[market.up_token_id,market.down_token_id],**metadata}
     evidence=asyncio.run(GammaFeeProvider(HTTP()).parameters(market))
     assert evidence.state==state
     if state==FeeState.VALID:

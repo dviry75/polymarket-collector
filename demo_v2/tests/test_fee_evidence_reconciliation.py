@@ -26,9 +26,9 @@ def fake_cash_fee(instance_id="eth-hour", **changes):
 
 
 def parameters(market, **changes):
-    market = replace(market, up_token_id="11", down_token_id="22")
+    market = replace(market, up_token_id=str((1<<40)+11), down_token_id=str((1<<40)+22))
     raw = dict(id=market.external_id, conditionId=market.condition_id, version="v1",
-        outcomes=["Up", "Down"], clobTokenIds=["11", "22"], feesEnabled=True,
+        outcomes=["Up", "Down"], clobTokenIds=[market.up_token_id, market.down_token_id], feesEnabled=True,
         feeSchedule={"rate":"0.07", "exponent":1, "takerOnly":True})
     raw.update(changes)
     class HTTP:

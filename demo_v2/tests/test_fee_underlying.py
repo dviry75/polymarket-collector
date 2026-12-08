@@ -62,7 +62,7 @@ def test_current_gamma_parameters_do_not_invent_units(market):
                 outcomes=["Down","Up"],clobTokenIds=[market.down_token_id,market.up_token_id],
                 feesEnabled=True,feeSchedule={"rate":"0.02","exponent":1})
     # Fake market fixture uses readable token IDs; public metadata parser requires numeric IDs.
-    market = replace(market,up_token_id="11",down_token_id="22")
+    market = replace(market,up_token_id=str((1<<40)+11),down_token_id=str((1<<40)+22))
     result = asyncio.run(GammaFeeProvider(HTTP()).parameters(market))
     assert result.state == FeeState.UNSUPPORTED and result.rate == Decimal("0.02")
     assert "UNVERIFIED" in result.reason

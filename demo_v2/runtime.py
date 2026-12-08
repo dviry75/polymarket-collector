@@ -6,7 +6,12 @@ from datetime import datetime, timezone, timedelta
 import time
 import json
 
-from .domain.eligibility import entry_eligible
+from .domain.eligibility import entry_eligible, scheduled
+from .activity import ActivityWatch
+from .providers.protocol import ProtocolError
+from .providers.underlying import movement_matches
+
+import httpx
 from .domain.models import market_definitions
 from .engine import DemoEngine
 from .decision_worker import DecisionWorker
@@ -55,6 +60,7 @@ class DemoRuntime:
         self._gate_health={}
         self._resync_requested={}
         self._restart_lock=asyncio.Lock()
+        self.activity = ActivityWatch()
 
     def record(self, component, healthy, reason="", *, critical=True):
         self.health.record(ComponentHealth(component,HealthState.READY if healthy else HealthState.NOT_READY,reason,critical))
@@ -136,7 +142,12 @@ class DemoRuntime:
             issues = getattr(provider,"issues",{})
             self.record("discovery",len(current)==21,"" if len(current)==21 else "FAMILIES_UNAVAILABLE",critical=False)
             for definition in market_definitions():
-                self.record("discovery:"+definition.key,definition.key in current,issues.get(definition.key,""),critical=False)
+                component="discovery:"+definition.key
+                if definition.key in current:
+                    self.record(component,True,critical=False)
+                    self._issues.pop(component,None)
+                else:
+                    self.issue(component,issues.get(definition.key) or "CURRENT_INSTANCE_UNAVAILABLE")
         except Exception:
             self.current = {}
             self.discovery_at = None
@@ -198,9 +209,17 @@ class DemoRuntime:
                     self.recorder.offer_resolution(evidence)
                     await self.command("resolve",evidence,reference=self.references.get(instance_id))
                     self.instances[instance_id] = instance_model(await asyncio.to_thread(self.repository.instance,instance_id))
+            except ProtocolError as exc:
+                failed = exc.code
+            except httpx.HTTPError:
+                failed = "RESOLUTION_NETWORK_ERROR"
             except Exception:
-                failed = True
-        self.record("resolution_provider",not failed,"RESOLUTION_REFRESH_FAILED" if failed else "",critical=False)
+                failed = "RESOLUTION_REFRESH_FAILED"
+        if failed:
+            self.issue("resolution_provider",failed)
+        else:
+            self.record("resolution_provider",True,critical=False)
+            self._issues.pop("resolution_provider",None)
 
     async def demand_once(self):
         data = self.providers.market_data
@@ -240,7 +259,37 @@ class DemoRuntime:
         for instance in demand:
             ready=all(data.token_ready(token) for token in (instance.up_token_id,instance.down_token_id))
             self.record("market:"+instance.instance_id,ready,"" if ready else "BOOKS_STALE_OR_MISSING",critical=False)
+        self.check_activity(now, rules, instances)
         self.prune_runtime_instances(now)
+
+    def check_activity(self, now, rules, instances):
+        scheduled_rules = {r["id"] for r in rules if r.get("enabled", r["spec"].enabled) and not r.get("archived", r["spec"].archived)
+                           and scheduled(r["spec"], now)}
+        eligible = set()
+        for rule in rules:
+            if rule["id"] not in scheduled_rules:
+                continue
+            for instance in instances:
+                if (instance.instance_id not in self.current.values()
+                        or instance.definition.key not in rule["spec"].markets
+                        or self.projection["counts"].get((rule["id"], instance.instance_id), 0) >= rule["spec"].entry_frequency):
+                    continue
+                reference = self.references.get(instance.instance_id)
+                if (self.entry_gate(rule, instance) and (not rule["spec"].underlying_filters or
+                        all(movement_matches(f, reference) for f in rule["spec"].underlying_filters))):
+                    eligible.add(rule["id"])
+        current = [i for i in instances if i.instance_id in self.current.values()
+                   and i.starts_at <= now < i.ends_at and i.status == "OPEN"]
+        available = self.discovery_at is not None and 0 <= (now-self.discovery_at).total_seconds() <= 30 and any(
+            i.definition.key in r["spec"].markets for i in current for r in rules if r["id"] in scheduled_rules)
+        self.activity.sample(time.monotonic(), scheduled_rules, eligible, available)
+        for name, bad, reason in (("market_availability", self.activity.missing, "NO_MARKETS_WHILE_SCHEDULED"),
+                                  ("entry_activity", bool(self.activity.idle_rules), "NO_ENTRIES_WHILE_ELIGIBLE")):
+            if bad:
+                self.issue(name, reason)
+            else:
+                self.record(name, True, critical=False)
+                self._issues.pop(name, None)
 
     def prune_runtime_instances(self, now):
         """Bound volatile market metadata, never delete durable research history.
@@ -320,7 +369,7 @@ class DemoRuntime:
                 self.record("engine_worker",False,"DECISION_CONSUMER_STOPPED")
 
     def pipeline_health(self):
-        return {"research_recorder":self.recorder.status(),"owner_pid":self.projection["pid"],"owner_alive":self.owner.alive,
+        return {"activity":self.activity.snapshot(),"research_recorder":self.recorder.status(),"owner_pid":self.projection["pid"],"owner_alive":self.owner.alive,
             "owner_last_rpc_seconds":self.owner.last_rpc_seconds,
             "projection_age_seconds":time.monotonic()-self._projection_at if self._projection_at else None,
             "loop_lag_seconds":self.loop_lag_seconds,"loop_lag_max_seconds":self.loop_lag_max_seconds,
@@ -334,7 +383,8 @@ class DemoRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.issue(component,type(exc).__name__)
+                self.issue(component, exc.code if isinstance(exc, ProtocolError) else
+                    "DISCOVERY_NETWORK_ERROR" if component == "discovery" and isinstance(exc, httpx.HTTPError) else type(exc).__name__)
                 if not self.owner.alive:
                     with suppress(Exception):
                         await asyncio.to_thread(self.repository.incident,component,type(exc).__name__)
@@ -402,6 +452,9 @@ class DemoRuntime:
                     continue
                 self.engine.generation=observations[-1].generation
                 self.engine.last_sequence=observations[-1].sequence
+                for effect in result.get("effects", ()):
+                    if effect.get("status") == "OPEN":
+                        self.activity.entered(effect["rule_id"])
                 self.engine.reason=result["reason"]
                 if result["reason"]:
                     raise ObservationRejected(result["reason"])

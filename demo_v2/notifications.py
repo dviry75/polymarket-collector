@@ -391,8 +391,12 @@ class Notifications:
                 previous=observed[key]
             age=(now-datetime.fromisoformat(previous['since'])).total_seconds()
             if bad and age>=30 and not previous['notified']:
+                explanation = {
+                    'NO_MARKETS_WHILE_SCHEDULED': 'לא נמצאו שווקים זמינים לכללים בזמן הפעילות במשך 3 דקות. יש לבדוק גילוי שווקים ותקשורת.',
+                    'NO_ENTRIES_WHILE_ELIGIBLE': 'כלל צבר 5 דקות שבהן היה כשיר להערכת כניסה ללא עסקה חדשה. זו התראת אבחון; ייתכן שמחיר הטריגר לא התקיים.',
+                }.get(component.reason, '')
                 self.enqueue(queue,state,settings,'SYSTEM_FAULT','health:'+key+':'+previous['since'],
-                    'תקלה: '+key,key+'\nמצב: '+component.state.value+'\nסיבה: '+component.reason+'\nהתקלה נמשכה לפחות 30 שניות.')
+                    'תקלה: '+key,key+'\nמצב: '+component.state.value+'\nסיבה: '+component.reason+'\n'+explanation+'\nהתקלה נמשכה לפחות 30 שניות.')
                 previous['notified']=True
             if not bad and age>=10 and previous['notified']:
                 self.enqueue(queue,state,settings,'SYSTEM_RECOVERY','recovery:'+key+':'+previous['since'],

@@ -79,10 +79,10 @@ def test_sol_hourly_uses_verified_solana_series_in_discovery():
     assert len(result)==2 and not provider.issues
 
 
-@pytest.mark.parametrize("version",["v2","v3","unknown"])
+@pytest.mark.parametrize("version",["v3","unknown"])
 def test_unsupported_protocol_cannot_select_legacy_ids_just_because_present(version):
     raw={**MARKETS[0]["market_metadata"],"version":version,"positionIds":["11","22"]}
-    with pytest.raises(ValueError,match="protocol"):
+    with pytest.raises(ValueError,match="UNKNOWN_PROTOCOL_VERSION"):
         labeled_tokens(raw)
 
 

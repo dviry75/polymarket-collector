@@ -62,7 +62,7 @@ class DemoRepository:
     def upsert_instance(self, instance: MarketInstance, metadata: dict | None = None) -> None:
         if not instance.verified or not instance.external_id or not instance.metadata_source or instance.discovered_at is None:
             raise ValueError("market instance requires verified identity and provenance")
-        metadata={**(metadata or {}),"_verified_definition":{"family_id":instance.definition.family_id,
+        metadata={**(metadata or {}),"protocol_version":instance.protocol_version,"_verified_definition":{"family_id":instance.definition.family_id,
             "provenance":instance.definition.provenance}}
         with self.database.transaction() as conn:
             if instance.definition.family_id:
@@ -73,7 +73,8 @@ class DemoRepository:
                           instance.down_token_id, utc(instance.starts_at), utc(instance.ends_at))
             if existing:
                 stored = tuple(existing[key] for key in ("definition_id", "external_id", "condition_id", "up_token_id", "down_token_id", "starts_at", "ends_at"))
-                if stored != identities:
+                stored_protocol=json.loads(existing["metadata_json"]).get("protocol_version", "v1")
+                if stored != identities or stored_protocol != instance.protocol_version:
                     raise ValueError("immutable market identity changed")
             else:
                 collision = conn.execute("SELECT id FROM demo_v2_instances WHERE up_token_id IN (?,?) OR down_token_id IN (?,?)",
@@ -333,4 +334,5 @@ def instance_model(row):
         row["up_token_id"],row["down_token_id"],datetime.fromisoformat(row["starts_at"]),datetime.fromisoformat(row["ends_at"]),
         external_id=row["external_id"],slug=row["slug"],discovered_at=datetime.fromisoformat(row["discovered_at"]),
         metadata_source=row["metadata_source"],verified=bool(row["verified"]),status=row["status"],
-        resolution_status=row["resolution_status"],winner_token_id=row["winner_token_id"],resolution_provenance=row["resolution_json"])
+        resolution_status=row["resolution_status"],winner_token_id=row["winner_token_id"],resolution_provenance=row["resolution_json"],
+        protocol_version=json.loads(row["metadata_json"]).get("protocol_version", "v1"))

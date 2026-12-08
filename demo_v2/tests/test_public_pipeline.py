@@ -21,7 +21,7 @@ NOW = datetime(2026,10,29,12,tzinfo=timezone.utc)
 
 def event_for(definition, index=1):
     market = {"id":str(index),"conditionId":"0x"+f"{index:064x}",
-        "outcomes":'["Down","Up"]',"clobTokenIds":json.dumps([str(2*index),str(2*index+1)]),
+        "outcomes":'["Down","Up"]',"clobTokenIds":json.dumps([str((1<<40)+2*index),str((1<<40)+2*index+1)]),
         "eventStartTime":(NOW-timedelta(seconds=1)).isoformat(),
         "endDate":(NOW+timedelta(seconds=definition.expected_duration-1)).isoformat(),
         "question":f"{definition.asset.value} Up or Down", "slug":f"verified-{index}",
@@ -33,7 +33,7 @@ def test_explicit_labels_are_used_instead_of_first_token_guessing():
     definition = market_definitions()[0]
     event = event_for(definition)
     instance, _ = parse_instance(event,definition,definition.key,NOW)
-    assert instance.up_token_id == "3" and instance.down_token_id == "2"
+    assert instance.up_token_id == str((1<<40)+3) and instance.down_token_id == str((1<<40)+2)
     assert instance.starts_at == NOW-timedelta(seconds=1)
     for invalid in ({"outcomes":'["Yes","No"]'}, {"clobTokenIds":'["2","2"]'},
                     {"eventStartTime":"2026-10-29T00:00:00Z"}, {"conditionId":"invalid"}):

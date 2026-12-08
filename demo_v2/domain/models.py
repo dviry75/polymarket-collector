@@ -69,8 +69,11 @@ class MarketInstance:
     resolution_status: str = "PENDING"
     winner_token_id: str | None = None
     resolution_provenance: str = ""
+    protocol_version: str = "v1"
 
     def __post_init__(self) -> None:
+        if self.protocol_version not in ("v1", "v2"):
+            raise ValueError("UNKNOWN_PROTOCOL_VERSION")
         require_aware(self.starts_at)
         require_aware(self.ends_at)
         if self.ends_at <= self.starts_at:

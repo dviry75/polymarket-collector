@@ -7,6 +7,10 @@ import re
 from dataclasses import replace
 from urllib.parse import quote
 
+import httpx
+
+from .protocol import ProtocolError, market_identity
+
 from ..domain.models import MarketDefinition, MarketInstance, OfficialResolution
 from ..domain.trading import decimal
 
@@ -33,17 +37,8 @@ def candidate_family(definition: MarketDefinition) -> str:
 
 
 def labeled_tokens(market: dict) -> tuple[str, str]:
-    if market.get("version") not in (None,"v1"):
-        # Protocol-v2 Position IDs are outside this CTF integration; never select
-        # legacy token IDs merely because both fields happen to be populated.
-        raise ValueError("unsupported public market protocol")
-    labels, tokens = array(market.get("outcomes")), array(market.get("clobTokenIds"))
-    if len(labels) != 2 or len(tokens) != 2 or len(set(map(str, tokens))) != 2:
-        raise ValueError("ambiguous binary outcomes/tokens")
-    mapping = {str(label).strip().lower():str(token) for label, token in zip(labels, tokens, strict=True)}
-    if set(mapping) != {"up", "down"} or not all(token.isdigit() and int(token)>0 for token in mapping.values()):
-        raise ValueError("explicit UP/DOWN labels and unique positive token IDs required")
-    return mapping["up"], mapping["down"]
+    _, up, down = market_identity(market)
+    return up, down
 
 
 def parse_instance(event: dict, definition: MarketDefinition, series_id: str, now: datetime) -> tuple[MarketInstance, dict]:
@@ -51,9 +46,10 @@ def parse_instance(event: dict, definition: MarketDefinition, series_id: str, no
     if not any(str(s.get("id")) == str(series_id) and s.get("slug") == candidate_family(definition) for s in series):
         raise ValueError("event does not belong to verified recurring family")
     candidates = []
+    identity_errors = []
     for market in event.get("markets") or []:
         try:
-            up, down = labeled_tokens(market)
+            version, up, down = market_identity(market)
             start, end = timestamp(market["eventStartTime"]), timestamp(market["endDate"])
             if (end-start).total_seconds() != definition.expected_duration:
                 continue
@@ -67,10 +63,14 @@ def parse_instance(event: dict, definition: MarketDefinition, series_id: str, no
             verified_definition=replace(definition,family_id=str(series_id),provenance="GAMMA_PUBLIC_SERIES")
             instance = MarketInstance(condition, verified_definition, condition, up, down, start, end,
                 external_id=str(market["id"]), slug=str(market.get("slug") or event.get("slug") or ""),
-                discovered_at=now, metadata_source="GAMMA_PUBLIC", verified=True, status=status)
-            candidates.append((instance, market))
+                discovered_at=now, metadata_source="GAMMA_PUBLIC", verified=True, status=status, protocol_version=version)
+            candidates.append((instance, {**market, "protocol_version": version}))
+        except ProtocolError as exc:
+            identity_errors.append(exc)
         except (ValueError, TypeError, KeyError):
             continue
+    if not candidates and identity_errors:
+        raise identity_errors[0]
     if len(candidates) != 1:
         raise ValueError("ambiguous or invalid recurring market instance")
     return candidates[0]
@@ -113,19 +113,26 @@ class GammaDiscovery:
                         "order":"endDate", "ascending":"true",
                     })
                 found = []
+                identity_errors = []
                 for event in events:
                     try:
                         instance, metadata = parse_instance(event, definition, str(series["id"]), now)
                         if instance.ends_at > now:
                             found.append(instance)
                             self.metadata[instance.instance_id] = metadata
+                    except ProtocolError as exc:
+                        identity_errors.append(exc.code)
                     except (ValueError, TypeError, KeyError):
                         continue
                 active = [i for i in found if i.starts_at <= now < i.ends_at and i.status == "OPEN"]
                 if len(active) != 1:
-                    self.issues[key] = "AMBIGUOUS_CURRENT_INSTANCE" if len(active)>1 else "CURRENT_INSTANCE_UNAVAILABLE"
+                    self.issues[key] = ("AMBIGUOUS_CURRENT_INSTANCE" if len(active)>1 else
+                        identity_errors[0] if identity_errors else "CURRENT_INSTANCE_UNAVAILABLE")
                     return []
                 return found
+            except httpx.HTTPError:
+                self.issues[key] = "DISCOVERY_NETWORK_ERROR"
+                return []
             except Exception as exc:
                 self.issues[key] = f"DISCOVERY_FAILED:{type(exc).__name__}"
                 return []
@@ -145,15 +152,19 @@ class GammaResolution:
         markets = [m for m in [response] if str(m.get("id")) == instance.external_id
                    and str(m.get("conditionId")) == instance.condition_id]
         if len(markets) != 1:
-            raise ValueError("official resolution market identity mismatch")
+            raise ProtocolError("RESOLUTION_IDENTITY_MISMATCH")
         market = markets[0]
-        if labeled_tokens(market) != (instance.up_token_id,instance.down_token_id):
-            raise ValueError("official resolution tokens changed")
-        if market.get("closed") is not True or market.get("umaResolutionStatus") != "resolved":
+        version, up, down = market_identity(market)
+        if version != instance.protocol_version or (up, down) != (instance.up_token_id,instance.down_token_id):
+            raise ProtocolError("RESOLUTION_IDENTITY_MISMATCH")
+        status_field = "resolutionStatus" if version == "v2" else "umaResolutionStatus"
+        if market.get("closed") is not True or market.get(status_field) != "resolved":
             return None
         labels, prices = array(market.get("outcomes")), array(market.get("outcomePrices"))
         if len(prices) != 2 or sorted(decimal(p) for p in prices) != [0,1]:
             return None
-        winner_label = str(labels[next(i for i,p in enumerate(prices) if decimal(p)==1)]).lower()
-        winner = instance.up_token_id if winner_label == "up" else instance.down_token_id
-        return OfficialResolution(instance.instance_id,winner,self.clock(),"GAMMA_PUBLIC_CLOSED_UMA_RESOLVED")
+        winner_label = str(labels[next(i for i,p in enumerate(prices) if decimal(p)==1)]).strip().lower()
+        winner = {"up": up, "down": down}[winner_label]
+        if winner not in (instance.up_token_id, instance.down_token_id):
+            raise ProtocolError("RESOLUTION_IDENTITY_MISMATCH")
+        return OfficialResolution(instance.instance_id,winner,self.clock(),"GAMMA_PUBLIC_CLOSED_" + status_field.upper() + "_RESOLVED")

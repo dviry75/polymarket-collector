@@ -25,6 +25,7 @@ SSH_OPTIONS=['-i',str(PRIVATE/'id_ed25519'),'-o','BatchMode=yes','-o','Identitie
     '-o','StrictHostKeyChecking=yes','-o','HostKeyAlias=polymarket-demo-vm',
     '-o','ConnectTimeout=5','-o','UserKnownHostsFile='+str(PRIVATE/'known_hosts')]
 TARGET='demoadmin@172.31.250.2'
+TARGET_MARKER=Path('/etc/polymarket-demo-vm/runtime-target.json')
 
 
 def run(*args,capture=False,cwd=None):
@@ -129,7 +130,7 @@ server {
 
 def release(args):
     # No host sudo or private config access: normal host -> pinned guest SSH.
-    marker=Path('/etc/polymarket-demo-vm/runtime-target.json')
+    marker=TARGET_MARKER
     if not marker.is_file() or marker.is_symlink() or marker.stat().st_uid!=0 or marker.stat().st_mode & 0o022:
         raise RuntimeError('Verified VM migration marker is required before releases')
     target=json.loads(marker.read_text())
@@ -164,6 +165,11 @@ def release(args):
         for p in sorted(output.rglob('*')) if p.is_file() and p.name!='update_release.py'}}
     (output/'manifest.json').write_text(json.dumps(fields,sort_keys=True,indent=2)+'\n')
     checksum=digest(output/'manifest.json')
+    if getattr(args, 'prepare_only', False):
+        print('VM release prepared only; no guest files or services changed: '+sha)
+        print('Bundle: '+str(output))
+        print('Manifest SHA256: '+checksum)
+        return
     remote=ssh('mktemp','-d','/home/demoadmin/demo-release-XXXXXX',capture=True).strip()
     if not re.fullmatch('/home/demoadmin/demo-release-[A-Za-z0-9]+',remote):raise RuntimeError('Unexpected guest staging path')
     run('scp',*SSH_OPTIONS,'-r',str(output)+'/.',TARGET+':'+remote+'/')
@@ -184,6 +190,7 @@ def main():
     deploy.add_argument('--output',type=Path,required=True);deploy.add_argument('--node',type=Path)
     deploy.add_argument('--wheels',type=Path)
     deploy.add_argument('--research-backups',action='store_true')
+    deploy.add_argument('--prepare-only',action='store_true',help='Build/checksum committed artifacts locally, then stop before upload or deployment')
     args=parser.parse_args()
     if args.action=='prepare-migration':migration(args)
     else:release(args)
