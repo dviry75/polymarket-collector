@@ -768,7 +768,8 @@ class DashboardReadModel:
         placeholders = ",".join("?" for _ in slugs)
         rows = self._all(
             f"""
-            SELECT event_id, {",".join(DEAL_BTC_TEXT_FIELDS + DEAL_BTC_RAW_FIELDS)}
+            SELECT event_id, outcome,
+                   {",".join(DEAL_BTC_TEXT_FIELDS + DEAL_BTC_RAW_FIELDS)}
             FROM live_strategy_deals
             WHERE event_id IN ({placeholders})
             """,
@@ -777,25 +778,37 @@ class DashboardReadModel:
         enrichment = {
             str(row.get("event_id")): {"btc": _deal_btc_fields(row)} for row in rows
         }
-        self._fill_resolution_close(enrichment)
+        sides = {str(row.get("event_id")): row.get("outcome") for row in rows}
+        self._fill_resolution_close(enrichment, sides)
         return enrichment
 
-    def _fill_resolution_close(self, enrichment: dict[str, dict[str, Any]]) -> None:
-        """BTC close of a resolution exit from the per-event reference.
+    def _fill_resolution_close(
+        self,
+        enrichment: dict[str, dict[str, Any]],
+        sides: dict[str, Any] | None = None,
+    ) -> None:
+        """BTC move of a held-to-resolution deal, from the per-event reference.
 
-        A resolution exit's BTC point is the event close. The trader takes it
-        from its in-memory tick buffer, which a restart empties
-        (BTC_CLOSE_PRICE_NO_TICK). live_btc_event_reference keeps the close
-        TWAP (what the market settles on, against the open TWAP), so use it
-        when the deal row has no exit price. Directional delta stays as
-        recorded (the side is not known here).
+        Polymarket settles a BTC 5m market on the Chainlink 60 s TWAP: close
+        TWAP against open TWAP (priceToBeat). The trader's own exit point is
+        the spot tick at close, and it is missing whenever no exit was
+        recorded (NO_EXIT_FILL, or BTC_CLOSE_PRICE_NO_TICK after a restart).
+        The spot close can sit on the other side of the open from the TWAP,
+        so the column showed a loss on a won deal and the reverse.
+
+        live_btc_event_reference keeps both TWAPs, so every deal that was
+        held to resolution (exit type RESOLUTION, or no exit recorded at all)
+        shows: exit price = close TWAP, open = open TWAP, and the move in the
+        deal's favour = (close - open) for YES/Up, (open - close) for NO/Down.
+        Its sign always matches the market outcome. Deals that exited by a
+        sell (STOP, TP, ...) keep their recorded values.
         """
-        missing = [
+        sides = sides or {}
+        held = [
             event_id for event_id, item in enrichment.items()
-            if item["btc"].get("btc_exit_type") == "RESOLUTION"
-            and item["btc"].get("btc_exit_price") is None
+            if item["btc"].get("btc_exit_type") in ("RESOLUTION", None, "")
         ]
-        if not missing:
+        if not held:
             return
         exists = self._all(
             "SELECT 1 AS ok FROM sqlite_master WHERE type='table' "
@@ -803,7 +816,7 @@ class DashboardReadModel:
         )
         if not exists:
             return
-        placeholders = ",".join("?" for _ in missing)
+        placeholders = ",".join("?" for _ in held)
         refs = self._all(
             f"""
             SELECT event_id, open_twap_text, close_twap_text, close_twap_ts_ms,
@@ -811,23 +824,39 @@ class DashboardReadModel:
             FROM live_btc_event_reference
             WHERE event_id IN ({placeholders})
             """,
-            tuple(missing),
+            tuple(held),
         )
         for ref in refs:
-            btc = enrichment[str(ref.get("event_id"))]["btc"]
-            twap = number_value(decimal_value(ref.get("close_twap_text")))
+            event_id = str(ref.get("event_id"))
+            btc = enrichment[event_id]["btc"]
+            open_twap = number_value(decimal_value(ref.get("open_twap_text")))
+            close_twap = number_value(decimal_value(ref.get("close_twap_text")))
+            side = str(sides.get(event_id) or "").upper()
+            direction = 1 if side in ("YES", "UP") else -1 if side in ("NO", "DOWN") else 0
+            if open_twap is not None and close_twap is not None and direction:
+                btc["btc_exit_type"] = "RESOLUTION"
+                btc["btc_exit_missing_reason"] = None
+                btc["btc_exit_age_ms"] = None
+                btc["btc_open_price"] = open_twap
+                btc["btc_exit_price"] = close_twap
+                btc["btc_exit_directional_delta_usd"] = round(
+                    (close_twap - open_twap) * direction, 2
+                )
+                btc["btc_exit_source"] = "EVENT_CLOSE_TWAP"
+                continue
+            # No complete TWAP pair: only fill a missing resolution close.
+            if btc.get("btc_exit_type") != "RESOLUTION" or btc.get("btc_exit_price") is not None:
+                continue
             spot = number_value(decimal_value(ref.get("close_price_text")))
-            close = twap if twap is not None else spot
+            close = close_twap if close_twap is not None else spot
             if close is None:
                 continue
             btc["btc_exit_price"] = close
             btc["btc_exit_source"] = (
-                "EVENT_CLOSE_TWAP" if twap is not None else "EVENT_CLOSE_SPOT"
+                "EVENT_CLOSE_TWAP" if close_twap is not None else "EVENT_CLOSE_SPOT"
             )
             if btc.get("btc_open_price") is None:
-                btc["btc_open_price"] = number_value(
-                    decimal_value(ref.get("open_twap_text"))
-                )
+                btc["btc_open_price"] = open_twap
 
     def _market_outcome_enrichment(
         self, condition_ids: list[str]

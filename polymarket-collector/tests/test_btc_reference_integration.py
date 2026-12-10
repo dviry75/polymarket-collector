@@ -797,3 +797,85 @@ def test_resolution_exit_with_recorded_tick_is_unchanged():
         btc = model.external_deal_history(resolve_window("today", now=NOW))["items"][0]["btc"]
         assert btc["btc_exit_price"] == 79950
         assert "btc_exit_source" not in btc
+
+
+def _held_deal_btc(*, outcome, exit_type, exit_price, exit_dir, missing, ref):
+    import sqlite3
+    from live.dashboard_read_model import DashboardReadModel, resolve_window
+    from scripts.migrate_external_fills import DDL
+    from test_dashboard_v1 import NOW, build_db, seed_verified_lifecycle
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, _config = build_db(tmp)
+        seed_verified_lifecycle(repo)
+        slug = "btc-updown-5m-1786529400"
+        with sqlite3.connect(repo.db_path) as conn:
+            conn.executescript(DDL)
+            conn.execute(
+                "INSERT INTO external_fills(trade_id,condition_id,event_slug,side,price,size,"
+                "notional_usd,fee_usd,matched_at,raw_json,ingested_at)"
+                " VALUES('t1','condition-t1',?,'BUY',0.74,10,7.4,0,'2026-08-12T10:00:03+00:00','{}',"
+                "'2026-08-12T10:00:04+00:00')",
+                (slug,),
+            )
+            conn.execute(
+                "UPDATE live_strategy_deals SET outcome=?, btc_open_price_text='80000',"
+                "btc_exit_type=?, btc_exit_price_text=?, btc_exit_directional_delta_usd=?,"
+                "btc_exit_missing_reason=?",
+                (outcome, exit_type, exit_price, exit_dir, missing),
+            )
+            if ref is not None:
+                conn.execute(
+                    "INSERT INTO live_btc_event_reference(event_id,window_start,open_twap_text,"
+                    "close_twap_text,close_twap_ts_ms,close_price_text,close_tick_ts_ms,"
+                    "created_at,updated_at)"
+                    " VALUES(?, 1786529400, ?, ?, 1786529700000, ?, 1786529700000,"
+                    " '2026-08-12T10:00:00+00:00', '2026-08-12T10:05:00+00:00')",
+                    (slug, *ref),
+                )
+        model = DashboardReadModel(LiveRepository(repo.db_path, query_only=True))
+        return model.external_deal_history(resolve_window("today", now=NOW))["items"][0]["btc"]
+
+
+def test_held_down_win_shows_twap_move_not_spot():
+    # Real case 1796898300: NO/Down won, spot close above the open (-21.96),
+    # TWAP close below it (+8.36 for the side).
+    btc = _held_deal_btc(
+        outcome="NO", exit_type="RESOLUTION", exit_price="47859.5668",
+        exit_dir="-21.9612", missing=None,
+        ref=("47837.6057", "47829.2501", "47859.5668"),
+    )
+    assert btc["btc_exit_price"] == 47829.2501
+    assert btc["btc_open_price"] == 47837.6057
+    assert btc["btc_exit_directional_delta_usd"] == 8.36
+    assert btc["btc_exit_source"] == "EVENT_CLOSE_TWAP"
+
+
+def test_held_deal_without_exit_record_gets_resolution_move():
+    btc = _held_deal_btc(
+        outcome="YES", exit_type=None, exit_price=None, exit_dir=None,
+        missing="NO_EXIT_FILL", ref=("47019.3447", "47066.2303", "47057.0029"),
+    )
+    assert btc["btc_exit_type"] == "RESOLUTION"
+    assert btc["btc_exit_missing_reason"] is None
+    assert btc["btc_exit_directional_delta_usd"] == 46.89
+
+
+def test_held_deal_without_reference_stays_missing():
+    btc = _held_deal_btc(
+        outcome="YES", exit_type=None, exit_price=None, exit_dir=None,
+        missing="NO_EXIT_FILL", ref=None,
+    )
+    assert btc["btc_exit_type"] is None
+    assert btc["btc_exit_missing_reason"] == "NO_EXIT_FILL"
+
+
+def test_sold_deal_keeps_recorded_exit():
+    btc = _held_deal_btc(
+        outcome="YES", exit_type="STOP", exit_price="79950", exit_dir="-50",
+        missing=None, ref=("80000", "80060.5", "80071"),
+    )
+    assert btc["btc_exit_type"] == "STOP"
+    assert btc["btc_exit_price"] == 79950
+    assert btc["btc_exit_directional_delta_usd"] == -50
+    assert "btc_exit_source" not in btc
