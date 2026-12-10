@@ -37,7 +37,7 @@ class StrategyPolicy:
     emergency_min_price: Decimal = Decimal("0.01")
     max_spend: Decimal = Decimal("8.00")
     max_exposure: Decimal = Decimal("8.00")
-    max_shares: Decimal = Decimal("8.00")
+    max_shares: Decimal = Decimal("5.00")
     entry_window_seconds: int = 120
     # No new entry once remaining <= this; exits are unaffected.
     entry_cutoff_seconds_before_close: int = 60
@@ -74,7 +74,7 @@ class AllInBudget:
     def __init__(
         self,
         max_spend: Decimal = Decimal("8.00"),
-        max_shares: Decimal = Decimal("8.00"),
+        max_shares: Decimal = Decimal("5.00"),
     ):
         self.max_spend = max_spend.quantize(MONEY_QUANTUM, rounding=ROUND_DOWN)
         self.max_shares = max_shares.quantize(SHARE_QUANTUM, rounding=ROUND_DOWN)

@@ -98,7 +98,7 @@ class LiveConfig:
     default_trade_amount_usd: Decimal = Decimal("8")
     max_trade_amount_usd: Decimal = Decimal("8")
     max_total_exposure_usd: Decimal = Decimal("8")
-    max_trade_tokens: Decimal = Decimal("8")
+    max_trade_tokens: Decimal = Decimal("5")
     max_open_deals: int = 1
     max_open_orders: int = 2
     max_active_rules: int = 1
@@ -265,7 +265,7 @@ class LiveConfig:
             max_trade_amount_usd=_decimal_env("LIVE_MAX_TRADE_AMOUNT_USD", "8"),
             max_total_exposure_usd=_decimal_env("LIVE_MAX_TOTAL_EXPOSURE_USD", "8"),
             max_open_deals=int(_env("LIVE_MAX_OPEN_DEALS", "1") or "1"),
-            max_trade_tokens=_decimal_env("LIVE_MAX_TRADE_TOKENS", "8"),
+            max_trade_tokens=_decimal_env("LIVE_MAX_TRADE_TOKENS", "5"),
             max_open_orders=int(_env("LIVE_MAX_OPEN_ORDERS", "2") or "2"),
             max_active_rules=int(_env("LIVE_MAX_ACTIVE_RULES", "1") or "1"),
             max_daily_realized_loss_usd=_decimal_env("LIVE_MAX_DAILY_REALIZED_LOSS_USD", "10"),
@@ -480,8 +480,8 @@ class LiveConfig:
             errors.append("entry amount and cap must remain exactly $8 All-In")
         if self.max_total_exposure_usd != Decimal("8"):
             errors.append("LIVE_MAX_TOTAL_EXPOSURE_USD must remain exactly 8")
-        if self.max_trade_tokens != Decimal("8"):
-            errors.append("LIVE_MAX_TRADE_TOKENS must remain exactly 8")
+        if self.max_trade_tokens != Decimal("5"):
+            errors.append("LIVE_MAX_TRADE_TOKENS must remain exactly 5")
         if self.max_open_deals != 1:
             errors.append("LIVE_MAX_OPEN_DEALS must remain exactly 1")
         if self.max_active_rules != 1:

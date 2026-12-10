@@ -136,7 +136,10 @@ def test_order_book_snapshot_delta_delete_duplicate_out_of_order_reconnect_two_t
 
 def test_all_in_rounding_fees_and_minimum():
     budget = AllInBudget(Decimal("8"))
-    assert budget.sdk_buy_parameters() == {"amount": "6.08", "max_spend": "8"}
+    assert budget.sdk_buy_parameters() == {"amount": "3.8", "max_spend": "8"}
+    assert AllInBudget(Decimal("8"), Decimal("8")).sdk_buy_parameters() == {
+        "amount": "6.08", "max_spend": "8",
+    }
     result = simulate_buy_fak(
         [{"price": "0.74", "size": "100"}], max_price=Decimal("0.76"),
         max_spend=Decimal("8"), fee_rate=Decimal("0.07"),
@@ -145,7 +148,7 @@ def test_all_in_rounding_fees_and_minimum():
     assert result.all_in <= Decimal("8")
     assert result.filled_shares <= Decimal("8")
     assert budget.minimum_viable(
-        min_order_shares=Decimal("8"), maximum_price=Decimal("0.76"),
+        min_order_shares=Decimal("5"), maximum_price=Decimal("0.76"),
         maximum_fee_fraction=Decimal("0.07"),
     ) == (True, "VIABLE")
     assert budget.minimum_viable(

@@ -52,8 +52,9 @@ CRITICAL_ALIGNMENT_GRACE_SECONDS = 0.25
 # Losing trades allowed per Jerusalem day (weekday() -> cap): Friday 2.
 DAILY_LOSING_TRADE_LIMITS = {4: 2}
 DEFAULT_DAILY_LOSING_TRADE_LIMIT = 4
-# Cost of one losing trade (an 8-share entry at 0.74 that resolves against us).
-LOSING_TRADE_COST_USD = Decimal("6.08")
+# Cost of one losing trade: a 5-share entry at the 0.76 max price that
+# resolves against us (5 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
+LOSING_TRADE_COST_USD = Decimal("3.80")
 # Jerusalem days with no losing-trade cap (one-off exceptions).
 DAILY_LOSING_TRADE_EXEMPT_DATES = frozenset({"2026-11-26"})
 CRITICAL_ALIGNMENT_POLL_SECONDS = 0.005
@@ -331,6 +332,12 @@ class LiveStrategyRuntime:
     def _hold_to_resolution(self) -> bool:
         """No TP / STOP / EMERGENCY / invalid-entry exits: hold to resolution."""
         return bool(getattr(getattr(self, "config", None), "hold_to_resolution", False))
+
+    def _entry_amount_text(self) -> str:
+        """Requested entry amount for timeline rows: max shares x max price."""
+        return AllInBudget(
+            self.policy.max_spend, self.policy.max_shares
+        ).sdk_buy_parameters(self.policy.entry_max_price)["amount"]
 
     @staticmethod
     def daily_losing_trade_limit(day: date) -> int:
@@ -2518,8 +2525,9 @@ class LiveStrategyRuntime:
             intent_id=intent_id, requested_action="BUY_MARKET_FAK",
             reason_code="ENTRY_PRICE_EXACT", previous_state="ELIGIBLE",
             new_state="ENTRY_INTENT_RESERVED", result_status="RESERVED",
-            requested_amount_text="6.08", requested_shares_text="8", parameters_json={
-                "max_price": "0.76", "max_spend": "8", "max_tokens": "8", "all_in": True,
+            requested_amount_text=self._entry_amount_text(), requested_shares_text=canonical_decimal(self.policy.max_shares), parameters_json={
+                "max_price": "0.76", "max_spend": "8",
+                "max_tokens": canonical_decimal(self.policy.max_shares), "all_in": True,
                 "frame_hash": frame_hash,
             },
         )
@@ -3236,7 +3244,7 @@ class LiveStrategyRuntime:
                     condition_id=market["condition_id"], token_id=update["asset_id"],
                     side=side, intent_id=intent_id, requested_action="BUY_MARKET_FAK",
                     reason_code="FAK_ZERO_FILL", result_status="ZERO_FILL",
-                    requested_amount_text="6.08", requested_shares_text="8", filled_shares_text="0",
+                    requested_amount_text=self._entry_amount_text(), requested_shares_text=canonical_decimal(self.policy.max_shares), filled_shares_text="0",
                     remaining_shares_text="0",
                 )
                 self._note_entry_liquidity(
@@ -3272,7 +3280,7 @@ class LiveStrategyRuntime:
                 new_state="POSITION_OPEN", result_status=(
                     "PARTIAL" if fill.remaining_request > 0 else "FILLED"
                 ),
-                requested_amount_text="6.08", requested_shares_text="8",
+                requested_amount_text=self._entry_amount_text(), requested_shares_text=canonical_decimal(self.policy.max_shares),
                 filled_shares_text=canonical_decimal(fill.filled_shares),
                 average_price_text=canonical_decimal(fill.average_price),
                 fees_text=canonical_decimal(fill.fee),
