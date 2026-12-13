@@ -302,10 +302,14 @@ class OfflineSigningTests(unittest.TestCase):
         self.resolve = resolve_order_exchange_address
         self.environment = get_environment_config(PRODUCTION)
 
-    def _typed_data(self, asset_id):
+    def _typed_data(self, asset_id, side="BUY"):
         from polymarket._internal.actions.orders.types import OrderDraft
 
         account = Account.create()
+        # BUY offers pUSD for shares; SELL offers 5 shares for >= $3.30.
+        offered, requested = (
+            (3_800_000, 5_000_000) if side == "BUY" else (5_000_000, 3_300_000)
+        )
         draft = OrderDraft(
             chain_id=137,
             exchange_address=self.resolve(
@@ -313,11 +317,11 @@ class OfflineSigningTests(unittest.TestCase):
             ),
             expiration=0,
             funder_address=account.address,
-            offered_amount=3_800_000,
-            order_type="GTC",
-            side="BUY",
+            offered_amount=offered,
+            order_type="FAK" if side == "SELL" else "GTC",
+            side=side,
             signer=account.address,
-            requested_amount=5_000_000,
+            requested_amount=requested,
             asset_id=asset_id,
         )
         unsigned = self.create_unsigned_order(
@@ -330,6 +334,16 @@ class OfflineSigningTests(unittest.TestCase):
         self.assertEqual(typed["domain"]["version"], "3")
         self.assertEqual(typed["domain"]["verifyingContract"].lower(), EXCHANGE_V3.lower())
         self.assertEqual(typed["message"]["tokenId"], int(V2_YES))
+        signed = Account.sign_typed_data(account.key, full_message=typed)
+        self.assertEqual(len(signed.signature), 65)
+
+    def test_v2_sell_is_signed_for_exchange_v3(self):
+        # Split exits (2026-12-13) sell the managed 5 shares of a V2 market.
+        typed, account = self._typed_data(V2_YES, side="SELL")
+        self.assertEqual(typed["domain"]["version"], "3")
+        self.assertEqual(typed["domain"]["verifyingContract"].lower(), EXCHANGE_V3.lower())
+        self.assertEqual(typed["message"]["tokenId"], int(V2_YES))
+        self.assertEqual(int(typed["message"]["side"]), 1)  # SELL
         signed = Account.sign_typed_data(account.key, full_message=typed)
         self.assertEqual(len(signed.signature), 65)
 

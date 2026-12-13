@@ -136,7 +136,7 @@ def test_order_book_snapshot_delta_delete_duplicate_out_of_order_reconnect_two_t
 
 def test_all_in_rounding_fees_and_minimum():
     budget = AllInBudget(Decimal("8"))
-    assert budget.sdk_buy_parameters() == {"amount": "3.8", "max_spend": "8"}
+    assert budget.sdk_buy_parameters() == {"amount": "7.6", "max_spend": "8"}
     assert AllInBudget(Decimal("8"), Decimal("8")).sdk_buy_parameters() == {
         "amount": "6.08", "max_spend": "8",
     }
@@ -157,7 +157,7 @@ def test_all_in_rounding_fees_and_minimum():
     )[0] is False
 
     assert budget.minimum_viable(
-        min_order_shares=Decimal("8.000001"), maximum_price=Decimal("0.76"),
+        min_order_shares=Decimal("10.000001"), maximum_price=Decimal("0.76"),
         maximum_fee_fraction=Decimal("0.07"),
     ) == (False, "MINIMUM_ORDER_EXCEEDS_TOKEN_CAP")
 

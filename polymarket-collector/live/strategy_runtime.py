@@ -52,9 +52,16 @@ CRITICAL_ALIGNMENT_GRACE_SECONDS = 0.25
 # Losing trades allowed per Jerusalem day (weekday() -> cap): Friday 2.
 DAILY_LOSING_TRADE_LIMITS = {4: 2}
 DEFAULT_DAILY_LOSING_TRADE_LIMIT = 4
-# Cost of one losing trade: a 5-share entry at the 0.76 max price that
-# resolves against us (5 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
-LOSING_TRADE_COST_USD = Decimal("3.80")
+# Cost of one losing trade: a 10-share entry at the 0.76 max price that
+# resolves against us (10 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
+LOSING_TRADE_COST_USD = Decimal("7.60")
+# Position states a split position returns to "held" from once its managed
+# shares are gone (sold by STOP / EMERGENCY / TP, or below the minimum order).
+SPLIT_RETURN_TO_HOLD_STATES = frozenset({"EXITING", "TP_OPEN"})
+SPLIT_FINAL_INTENT_STATES = frozenset({
+    "FILLED", "PARTIAL_FINAL", "ZERO_FILL", "CANCELED", "REJECTED", "FAILED",
+    "SETTLED", "REDEEMED",
+})
 # Jerusalem days with no losing-trade cap (one-off exceptions).
 DAILY_LOSING_TRADE_EXEMPT_DATES = frozenset({"2026-11-26"})
 CRITICAL_ALIGNMENT_POLL_SECONDS = 0.005
@@ -332,6 +339,106 @@ class LiveStrategyRuntime:
     def _hold_to_resolution(self) -> bool:
         """No TP / STOP / EMERGENCY / invalid-entry exits: hold to resolution."""
         return bool(getattr(getattr(self, "config", None), "hold_to_resolution", False))
+
+    def _split_exits(self) -> bool:
+        """Hold-to-resolution with a managed slice (LIVE_SPLIT_EXIT_ENABLED).
+
+        False keeps the plain hold-everything behaviour exactly; it is the
+        kill switch back to it.
+        """
+        config = getattr(self, "config", None)
+        return self._hold_to_resolution() and bool(
+            getattr(config, "split_exit_enabled", False)
+        )
+
+    def _split_hold_reserve(self, position: dict[str, Any]) -> Decimal:
+        """Shares of this position that are always held to resolution.
+
+        ``split_hold_shares`` (5) of the acquired shares are held. The rest is
+        managed only if it is at least the exchange minimum order; a smaller
+        rest (a partial entry fill) is held too.
+        """
+        acquired = (
+            decimal_value(position.get("acquired_shares_text")) or Decimal("0")
+        )
+        hold = decimal_value(
+            getattr(getattr(self, "config", None), "split_hold_shares", None)
+        )
+        if hold is None:
+            hold = Decimal("5")
+        minimum = self._min_order(str(position.get("condition_id") or ""))
+        if acquired - hold < minimum:
+            return acquired
+        return hold
+
+    def _split_managed_shares(self, position: dict[str, Any]) -> Decimal:
+        """Shares the STOP / EMERGENCY / TP exits may still sell (split mode).
+
+        Remaining minus the held reserve; a managed rest below the exchange
+        minimum cannot be sold and counts as held (0 here).
+        """
+        if not self._split_exits():
+            return Decimal("0")
+        remaining = (
+            decimal_value(position.get("remaining_shares_text")) or Decimal("0")
+        )
+        managed = remaining - self._split_hold_reserve(position)
+        minimum = self._min_order(str(position.get("condition_id") or ""))
+        return managed if managed >= minimum and managed > 0 else Decimal("0")
+
+    def _split_can_exit(self, position: dict[str, Any]) -> bool:
+        return self._split_exits() and self._split_managed_shares(position) > 0
+
+    def _exits_blocked(self, position: dict[str, Any]) -> bool:
+        """Hold-to-resolution blocks this position's automatic exits."""
+        return self._hold_to_resolution() and not self._split_can_exit(position)
+
+    def _split_return_to_hold(self, positions: list[dict[str, Any]]) -> bool:
+        """A split position whose managed slice is gone goes back to plain
+        "held" (OPEN, no latch), exactly like every hold-to-resolution
+        position. Runs from the exit supervisor tick, whichever path (FAK
+        response, reconciliation, maker fill) applied the sell."""
+        if not self._split_exits():
+            return False
+        changed = False
+        for position in positions:
+            state = str(position.get("state") or "").upper()
+            remaining = (
+                decimal_value(position.get("remaining_shares_text"))
+                or Decimal("0")
+            )
+            if (
+                remaining <= 0
+                or self._split_managed_shares(position) > 0
+                or position.get("active_exit_intent_id")
+                or (
+                    position.get("tp_intent_id")
+                    and str(position.get("tp_intent_state") or "").upper()
+                    not in SPLIT_FINAL_INTENT_STATES
+                )
+                or not (
+                    state in SPLIT_RETURN_TO_HOLD_STATES
+                    or (state == "OPEN" and int(position.get("stop_stage") or 0) >= 1)
+                )
+            ):
+                continue
+            position_id = str(position["position_id"])
+            if self.repo.return_split_position_to_hold(position_id):
+                changed = True
+                self._stop_owned_positions.discard(position_id)
+                self.repo.timeline(
+                    severity="INFO", category="EXIT", component="strategy",
+                    source="exit_supervisor",
+                    event_id=str(position.get("event_id") or ""),
+                    condition_id=str(position.get("condition_id") or ""),
+                    token_id=str(position.get("token_id") or ""),
+                    requested_action="SPLIT_RETURN_TO_HOLD",
+                    reason_code="SPLIT_MANAGED_SHARES_DONE",
+                    previous_state=state, new_state="OPEN",
+                    result_status="HELD",
+                    remaining_shares_text=position.get("remaining_shares_text"),
+                )
+        return changed
 
     def _entry_amount_text(self) -> str:
         """Requested entry amount for timeline rows: max shares x max price."""
@@ -1019,7 +1126,7 @@ class LiveStrategyRuntime:
         frame_hash: str,
     ) -> bool:
         """Publish one per-position STOP obligation without awaiting anything."""
-        if self._hold_to_resolution():
+        if self._exits_blocked(position):
             return False
         mailbox = getattr(self, "_stop_obligations", None)
         wakeup = getattr(self, "_stop_obligation_event", None)
@@ -1511,7 +1618,13 @@ class LiveStrategyRuntime:
                     previous.get("best_bid")
                 )
 
-                holding = self._hold_to_resolution()
+                holding = self._hold_to_resolution() and not (
+                    self._split_exits()
+                    and any(
+                        self._split_managed_shares(pos) > 0
+                        for pos in self._positions_from_ram(asset_id)
+                    )
+                )
                 stop_now = (
                     not holding
                     and bid_value is not None
@@ -2878,7 +2991,7 @@ class LiveStrategyRuntime:
 
         # P0-B — invalid entry: the recorded fill price is materially worse
         # than the signal. Latch an aggressive liquidation immediately.
-        if self._hold_to_resolution():
+        if self._exits_blocked(position):
             # Held to resolution: no invalid-entry liquidation, no STOP latch.
             # A stop latched before the switch still finishes below.
             if int(position.get("stop_stage") or 0) >= 1:
@@ -2886,7 +2999,9 @@ class LiveStrategyRuntime:
                 self._exit_wakeup.set()
             return
 
-        if str(position.get("entry_policy_status") or "VALID") != "OUTSIDE_POLICY":
+        # Split mode never liquidates an invalid entry (operator decision
+        # 2026-12-13); only STOP / EMERGENCY / TP on the managed slice.
+        if not self._hold_to_resolution() and str(position.get("entry_policy_status") or "VALID") != "OUTSIDE_POLICY":
             fill_price = decimal_value(position.get("average_entry_price_text"))
             if fill_price is not None and fill_price > 0:
                 floor = (
@@ -3856,8 +3971,11 @@ class LiveStrategyRuntime:
             or Decimal("0")
         )
         min_sellable = self._min_order(str(position.get("condition_id") or ""))
+        if self._split_exits():
+            # Only the managed slice gets a take profit.
+            remaining = self._split_managed_shares(position)
         if (
-            self._hold_to_resolution()
+            self._exits_blocked(position)
             or remaining <= 0
             or remaining < min_sellable
             or position.get("tp_intent_id")
@@ -4236,6 +4354,10 @@ class LiveStrategyRuntime:
                 )
             ):
                 return
+            if self._split_exits() and self._split_managed_shares(position) <= 0:
+                # Split mode: the held slice is never sold by a latched exit;
+                # the supervisor tick returns this position to plain hold.
+                return
             if stop_latched:
                 self._exit_tracker.mark_stop_latched(position_id)
 
@@ -4526,6 +4648,23 @@ class LiveStrategyRuntime:
                 if position_id not in open_ids:
                     self._release_stop_protection_pause(position_id)
 
+        if self._split_return_to_hold(positions):
+            await self._refresh_hot_state_once()
+            positions = [
+                dict(position)
+                for token_positions in (
+                    self._hot_state.get("positions_by_token") or {}
+                ).values()
+                for position in token_positions
+                if isinstance(position, dict)
+                and (
+                    decimal_value(position.get("remaining_shares_text"))
+                    or Decimal("0")
+                ) > 0
+                and str(position.get("state") or "").upper()
+                in EXIT_SUPERVISION_POSITION_STATES
+            ]
+
         active_ids = {str(position["position_id"]) for position in positions}
         self._exit_tracker.prune(active_ids)
         try:
@@ -4781,7 +4920,7 @@ class LiveStrategyRuntime:
 
             if (
                 not stop_latched
-                and not self._hold_to_resolution()
+                and not self._exits_blocked(position)
                 and (event_ready or critical_stop)
                 and bid is not None
                 and bid <= self.policy.stop_price
@@ -5062,6 +5201,9 @@ class LiveStrategyRuntime:
             decimal_value(position.get("remaining_shares_text"))
             or Decimal("0")
         )
+        if self._split_exits() and str(purpose).upper() != "EMERGENCY_OPERATOR":
+            if self._split_managed_shares(position) <= 0:
+                return
         minimum = self._min_order(str(position.get("condition_id") or ""))
         if 0 < remaining_obligation < minimum:
             self._exit_tracker.fault(
@@ -5292,11 +5434,21 @@ class LiveStrategyRuntime:
                 position,
             )
         shares = decimal_value(position.get("sellable_shares_text")) or Decimal("0")
+        split_cap: Decimal | None = None
+        if self._split_exits() and str(purpose).upper() != "EMERGENCY_OPERATOR":
+            # Split mode: STOP / EMERGENCY sell only the managed slice; the
+            # held shares stay for resolution. The operator close sells all.
+            split_cap = self._split_managed_shares(position)
+            if split_cap <= 0:
+                return
+            shares = min(shares, split_cap)
         if shares <= 0:
             pending_shares = (
                 decimal_value(position.get("remaining_shares_text"))
                 or Decimal("0")
             )
+            if split_cap is not None:
+                pending_shares = min(pending_shares, split_cap)
 
             if pending_shares <= 0 or self.paper_mode():
                 return

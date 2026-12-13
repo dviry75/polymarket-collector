@@ -3400,6 +3400,58 @@ class StrategyRepository:
             "_newly_latched": newly_latched,
         }
 
+    def return_split_position_to_hold(self, position_id: str) -> bool:
+        """Split mode: the managed slice is gone, the rest is held.
+
+        Clears the one-way STOP latch and puts the position (and its event)
+        back to OPEN, the state every hold-to-resolution position resolves
+        from. Guarded: only while no exit / TP order is in flight.
+        """
+        ts = now_iso()
+        with self.base.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT * FROM live_strategy_positions WHERE position_id=?",
+                (position_id,),
+            ).fetchone()
+            tp_live = False
+            if current is not None and current["tp_intent_id"]:
+                tp_row = conn.execute(
+                    "SELECT state FROM live_strategy_intents WHERE intent_id=?",
+                    (current["tp_intent_id"],),
+                ).fetchone()
+                tp_live = tp_row is not None and str(
+                    tp_row["state"] or ""
+                ).upper() not in FINAL_INTENT_STATES
+            if (
+                current is None
+                or (decimal_value(current["remaining_shares_text"]) or Decimal("0")) <= 0
+                or current["active_exit_intent_id"]
+                or tp_live
+                or str(current["state"] or "").upper()
+                not in {"EXITING", "TP_OPEN", "OPEN"}
+            ):
+                conn.rollback()
+                return False
+            conn.execute(
+                """
+                UPDATE live_strategy_positions
+                SET state='OPEN',stop_stage=0,exit_obligation_reason=NULL,
+                    tp_intent_id=NULL,updated_at=?
+                WHERE position_id=?
+                """,
+                (ts, position_id),
+            )
+            conn.execute(
+                """
+                UPDATE live_event_states SET status='OPEN',updated_at=?
+                WHERE event_id=? AND status IN ('EXITING','TP_OPEN')
+                """,
+                (ts, current["event_id"]),
+            )
+            conn.commit()
+        return True
+
     def latch_invalid_entry_exit(
         self,
         position_id: str,

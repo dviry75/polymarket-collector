@@ -94,11 +94,16 @@ class LiveConfig:
     # emergency close still works. The dataclass default keeps the historical
     # exits (tests); from_env defaults to holding (LIVE_HOLD_TO_RESOLUTION).
     hold_to_resolution: bool = False
+    # With hold_to_resolution: the shares above split_hold_shares are
+    # managed by the historical STOP 0.66 / EMERGENCY 0.60 / TP 0.96 exits;
+    # split_hold_shares are always held to resolution. False = hold all.
+    split_exit_enabled: bool = False
+    split_hold_shares: Decimal = Decimal("5")
     canary_event_limit: int = 1
     default_trade_amount_usd: Decimal = Decimal("8")
     max_trade_amount_usd: Decimal = Decimal("8")
     max_total_exposure_usd: Decimal = Decimal("8")
-    max_trade_tokens: Decimal = Decimal("5")
+    max_trade_tokens: Decimal = Decimal("10")
     max_open_deals: int = 1
     max_open_orders: int = 2
     max_active_rules: int = 1
@@ -260,12 +265,14 @@ class LiveConfig:
             canary_armed=_bool_env("LIVE_CANARY_ARMED", False),
             continuous_trading_enabled=_bool_env("LIVE_CONTINUOUS_TRADING_ENABLED", False),
             hold_to_resolution=_bool_env("LIVE_HOLD_TO_RESOLUTION", True),
+            split_exit_enabled=_bool_env("LIVE_SPLIT_EXIT_ENABLED", True),
+            split_hold_shares=_decimal_env("LIVE_SPLIT_HOLD_SHARES", "5"),
             canary_event_limit=int(_env("LIVE_CANARY_EVENT_LIMIT", "1") or "1"),
             default_trade_amount_usd=_decimal_env("LIVE_DEFAULT_TRADE_AMOUNT_USD", "8"),
             max_trade_amount_usd=_decimal_env("LIVE_MAX_TRADE_AMOUNT_USD", "8"),
             max_total_exposure_usd=_decimal_env("LIVE_MAX_TOTAL_EXPOSURE_USD", "8"),
             max_open_deals=int(_env("LIVE_MAX_OPEN_DEALS", "1") or "1"),
-            max_trade_tokens=_decimal_env("LIVE_MAX_TRADE_TOKENS", "5"),
+            max_trade_tokens=_decimal_env("LIVE_MAX_TRADE_TOKENS", "10"),
             max_open_orders=int(_env("LIVE_MAX_OPEN_ORDERS", "2") or "2"),
             max_active_rules=int(_env("LIVE_MAX_ACTIVE_RULES", "1") or "1"),
             max_daily_realized_loss_usd=_decimal_env("LIVE_MAX_DAILY_REALIZED_LOSS_USD", "10"),
@@ -480,8 +487,10 @@ class LiveConfig:
             errors.append("entry amount and cap must remain exactly $8 All-In")
         if self.max_total_exposure_usd != Decimal("8"):
             errors.append("LIVE_MAX_TOTAL_EXPOSURE_USD must remain exactly 8")
-        if self.max_trade_tokens != Decimal("5"):
-            errors.append("LIVE_MAX_TRADE_TOKENS must remain exactly 5")
+        if self.max_trade_tokens != Decimal("10"):
+            errors.append("LIVE_MAX_TRADE_TOKENS must remain exactly 10")
+        if self.split_hold_shares != Decimal("5"):
+            errors.append("LIVE_SPLIT_HOLD_SHARES must remain exactly 5")
         if self.max_open_deals != 1:
             errors.append("LIVE_MAX_OPEN_DEALS must remain exactly 1")
         if self.max_active_rules != 1:
@@ -687,6 +696,8 @@ class LiveConfig:
             "canary_armed": self.canary_armed,
             "continuous_trading_enabled": self.continuous_trading_enabled,
             "hold_to_resolution": self.hold_to_resolution,
+            "split_exit_enabled": self.split_exit_enabled,
+            "split_hold_shares": str(self.split_hold_shares),
             "canary_event_limit": self.canary_event_limit,
             "default_trade_amount_usd": str(self.default_trade_amount_usd),
             "max_trade_amount_usd": str(self.max_trade_amount_usd),
