@@ -178,6 +178,76 @@ def _deal_btc_fields(row: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
+SPLIT_EXIT_LABELS = {"STOP_066": "STOP", "TAKE_PROFIT": "TP"}
+
+
+def _split_exit_type(purposes: dict[str, float]) -> str | None:
+    """STOP / TP / EMERGENCY (or "STOP+TP" when both sold shares)."""
+    names: list[str] = []
+    for purpose, shares in sorted(purposes.items(), key=lambda kv: -kv[1]):
+        if shares <= 0:
+            continue
+        label = SPLIT_EXIT_LABELS.get(
+            purpose, "EMERGENCY" if purpose.startswith("EMERGENCY") else purpose
+        )
+        if label not in names:
+            names.append(label)
+    return "+".join(names) or None
+
+
+def deal_split_view(item: dict[str, Any], purposes: dict[str, float]) -> dict[str, Any] | None:
+    """The two halves of a deal: shares sold by an exit and shares held.
+
+    Split exits (2026-12-13): 10 shares bought, 5 managed by STOP 0.66 / TP
+    0.96, 5 held to resolution. Works for any deal: a deal with no sale is
+    all held, an old fully-stopped deal is all sold. Per-half result uses the
+    deal's all-in buy cost per share (buy notional + buy fees). The held half
+    pays $1/share on a won market and $0 on a lost one; it has no result
+    until the market resolves.
+    """
+    buy = float(item.get("buy_size") or 0.0)
+    if buy <= 1e-9:
+        return None
+    sold = max(0.0, float(item.get("sell_size") or 0.0))
+    held = max(0.0, buy - sold)
+    cost = (
+        float(item.get("buy_notional_usd") or 0.0)
+        + float(item.get("buy_fees_usd") or 0.0)
+    ) / buy
+    winner = str(item.get("market_outcome") or "").strip().upper()
+    bought = [
+        v.strip().upper() for v in str(item.get("outcomes") or "").split(",") if v.strip()
+    ]
+    held_result = None
+    if winner and len(bought) == 1:
+        held_result = "won" if bought[0] == winner else "lost"
+    sold_pnl = None
+    sold_price = None
+    if sold > 1e-9:
+        sold_price = float(item.get("sell_notional_usd") or 0.0) / sold
+        sold_pnl = round(
+            float(item.get("sell_notional_usd") or 0.0)
+            - float(item.get("sell_fees_usd") or 0.0)
+            - sold * cost,
+            2,
+        )
+    held_pnl = None
+    if held > 1e-6 and held_result is not None:
+        held_pnl = round((held if held_result == "won" else 0.0) - held * cost, 2)
+    return {
+        "bought_shares": round(buy, 6),
+        "sold_shares": round(sold, 6),
+        "held_shares": round(held, 6),
+        "is_split": sold > 1e-6 and held > 1e-6,
+        "exit_type": _split_exit_type(purposes) if sold > 1e-9 else None,
+        "sold_price": None if sold_price is None else round(sold_price, 4),
+        "sold_pnl_usd": sold_pnl,
+        "held_result": held_result if held > 1e-6 else None,
+        "held_pnl_usd": held_pnl,
+        "cost_per_share": round(cost, 4),
+    }
+
+
 class DashboardReadModel:
     def __init__(
         self,
@@ -858,6 +928,34 @@ class DashboardReadModel:
             if btc.get("btc_open_price") is None:
                 btc["btc_open_price"] = open_twap
 
+    def _exit_purpose_enrichment(
+        self, condition_ids: list[str]
+    ) -> dict[str, dict[str, float]]:
+        """Shares sold per exit purpose (STOP_066 / TAKE_PROFIT / EMERGENCY_*)
+        of each deal, from the trader's filled EXIT / TP intents."""
+        ids = [c for c in dict.fromkeys(condition_ids) if c]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = self._all(
+            f"""
+            SELECT condition_id, purpose,
+                   SUM(CAST(filled_shares_text AS REAL)) AS shares
+            FROM live_strategy_intents
+            WHERE condition_id IN ({placeholders})
+              AND action IN ('EXIT','TP')
+              AND CAST(filled_shares_text AS REAL) > 0
+            GROUP BY condition_id, purpose
+            """,
+            tuple(ids),
+        )
+        out: dict[str, dict[str, float]] = {}
+        for row in rows:
+            out.setdefault(str(row.get("condition_id")), {})[
+                str(row.get("purpose") or "")
+            ] = float(row.get("shares") or 0.0)
+        return out
+
     def _market_outcome_enrichment(
         self, condition_ids: list[str]
     ) -> dict[str, dict[str, Any]]:
@@ -958,6 +1056,7 @@ class DashboardReadModel:
         entry_enrichment = self._entry_liquidity_enrichment(condition_ids)
         btc_enrichment = self._btc_enrichment([row.get("event_slug") for row in rows])
         outcome_enrichment = self._market_outcome_enrichment(condition_ids)
+        exit_purposes = self._exit_purpose_enrichment(condition_ids)
         items = []
         for row in rows:
             buy_size = float(row.get("buy_size") or 0.0)
@@ -994,6 +1093,9 @@ class DashboardReadModel:
             item.update(enrichment.get(row.get("condition_id"), {}))
             item.update(entry_enrichment.get(row.get("condition_id"), {}))
             item.update(btc_enrichment.get(row.get("event_slug"), {}))
+            item["split"] = deal_split_view(
+                item, exit_purposes.get(row.get("condition_id"), {})
+            )
             items.append(item)
         return {
             "items": items, "page": page, "page_size": page_size,

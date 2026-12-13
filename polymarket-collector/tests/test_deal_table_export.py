@@ -16,7 +16,7 @@ from tools.export_trade_history_simple import write_workbook
 
 # The dashboard's <th> list in app/page.tsx (polymarket-dashboard repo).
 DASHBOARD_HEADERS = (
-    "#", "התחלה", "סיום", "שוק", "טוקן", "פעולות", "קנייה $", "מחיר קנייה",
+    "#", "התחלה", "סיום", "שוק", "טוקן", "פעולות", "פיצול", "קנייה $", "מחיר קנייה",
     "מכירה $", "מחיר מכירה", "עמלות", "תזרים", "נזילות כניסה", "BTC בכניסה",
     "BTC ביציאה", "תוצאת שוק", "סטטוס",
 )

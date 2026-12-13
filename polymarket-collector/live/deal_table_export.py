@@ -34,7 +34,7 @@ RED = "C62828"
 
 # Dashboard table columns, same order and titles.
 TABLE_COLUMNS = (
-    "#", "התחלה", "סיום", "שוק", "טוקן", "פעולות", "קנייה $", "מחיר קנייה",
+    "#", "התחלה", "סיום", "שוק", "טוקן", "פעולות", "פיצול", "קנייה $", "מחיר קנייה",
     "מכירה $", "מחיר מכירה", "עמלות", "תזרים", "נזילות כניסה", "BTC בכניסה",
     "BTC ביציאה", "תוצאת שוק", "סטטוס",
 )
@@ -154,6 +154,47 @@ def market_result(row: dict[str, Any]) -> tuple[str, str]:
     return winner, "positive" if bought[0] == winner else "negative"
 
 
+def _shares(value: float) -> str:
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def split_text(split: Any) -> tuple[str, str]:
+    """(text, tone) of the dashboard "פיצול" cell — mirrors splitCell()."""
+    if not isinstance(split, dict):
+        return "—", ""
+    parts: list[str] = []
+    pnl_total = 0.0
+    known = True
+    sold = float(split.get("sold_shares") or 0.0)
+    held = float(split.get("held_shares") or 0.0)
+    if sold > 1e-6:
+        price = split.get("sold_price")
+        label = split.get("exit_type") or "מכירה"
+        text = f"נמכרו {_shares(sold)} · {label}"
+        if price is not None:
+            text += f" {float(price):.2f}"
+        pnl = split.get("sold_pnl_usd")
+        if pnl is not None:
+            text += f" ({float(pnl):+.2f}$)"
+            pnl_total += float(pnl)
+        parts.append(text)
+    if held > 1e-6:
+        result = split.get("held_result")
+        label = {"won": "ניצח", "lost": "הפסיד"}.get(str(result), "ממתין להכרעה")
+        text = f"הוחזקו {_shares(held)} · {label}"
+        pnl = split.get("held_pnl_usd")
+        if pnl is not None:
+            text += f" ({float(pnl):+.2f}$)"
+            pnl_total += float(pnl)
+        else:
+            known = False
+        parts.append(text)
+    if not parts:
+        return "—", ""
+    tone = "" if not known else "positive" if pnl_total >= 0 else "negative"
+    return " | ".join(parts), tone
+
+
 def table_row(item: dict[str, Any]) -> dict[str, tuple[Any, str]]:
     """One deal as {column: (value, tone)}."""
     btc = item.get("btc") if isinstance(item.get("btc"), dict) else {}
@@ -178,6 +219,7 @@ def table_row(item: dict[str, Any]) -> dict[str, tuple[Any, str]]:
                 or _text(item.get("deal_key")), ""),
         "טוקן": (_text(item.get("outcomes")) or "—", ""),
         "פעולות": (int(item.get("action_count") or 0), ""),
+        "פיצול": split_text(item.get("split")),
         "קנייה $": (_num(item.get("buy_notional_usd")), ""),
         "מחיר קנייה": (_price(item.get("buy_notional_usd"), item.get("buy_size")), ""),
         "מכירה $": (_num(item.get("sell_notional_usd")), ""),
