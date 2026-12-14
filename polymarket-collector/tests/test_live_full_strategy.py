@@ -3649,6 +3649,39 @@ def test_resolved_loser_partial_exit_balance_still_gaps():
         temp.cleanup()
 
 
+def test_resolved_loser_split_held_half_terminalizes():
+    # Split exits: 10.270271 bought, STOP sold 5.27, 5.000271 held to a lost
+    # market. The on-chain balance matches what the position still records
+    # (local text rounded to 5.0002), so it is the expected worthless held
+    # half -> RESOLVED_LOSER, not a MANUAL_ONLY contradiction (2026-12-14).
+    temp, base, strategy, adapter, position = _resolved_position_case(
+        event_id="resolved-loser-split-held",
+        winner_is_local=False,
+        balance="5.000271",
+    )
+    try:
+        with base.connect() as conn:
+            conn.execute(
+                "UPDATE live_strategy_positions "
+                "SET acquired_shares_text='10.270271',remaining_shares_text='5.0002',"
+                "exit_value_text='3.31',state='OPEN' WHERE position_id=?",
+                (position["position_id"],),
+            )
+            conn.commit()
+        result = asyncio.run(
+            ReconciliationWorker(base, adapter, strategy).run_once("test")
+        )
+        assert result["status"] == "ok", result
+        assert any(
+            repair["type"] == "resolved_loser_held_half_terminal"
+            for repair in result["repairs"]
+        )
+        current = strategy.position_for_token(position["token_id"])
+        assert current["state"] == "RESOLVED_LOSER"
+    finally:
+        temp.cleanup()
+
+
 def test_resolved_winner_authoritative_zero_remains_fail_closed():
     temp, base, strategy, adapter, position = _resolved_position_case(
         event_id="resolved-winner-zero",

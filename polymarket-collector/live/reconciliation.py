@@ -980,12 +980,25 @@ class ReconciliationWorker:
                     full_balance_still_held = (
                         abs(observed - acquired_local) <= Decimal("0.001")
                     )
+                    # Split exits (5 sold by STOP/TP, 5 held to resolution):
+                    # the held half of a loser keeps exactly the shares the
+                    # position still records. A balance that matches the local
+                    # remaining after a completed partial exit is the expected
+                    # worthless held half, not a contradiction.
+                    held_half_after_exit = (
+                        local_state == "OPEN"
+                        and acquired_local > 0
+                        and Decimal("0") < remaining_local < acquired_local
+                        and abs(observed - remaining_local) <= Decimal("0.001")
+                    )
                     if (
                         evidence_source == "conditional_token_balance"
                         and not linked_intent_id
                         and local_state not in {"QUARANTINED", "RESOLVED_LOSER"}
-                        and never_partially_exited
-                        and full_balance_still_held
+                        and (
+                            (never_partially_exited and full_balance_still_held)
+                            or held_half_after_exit
+                        )
                         and not _within_position_propagation_grace(
                             local.get("created_at")
                         )
@@ -1007,7 +1020,12 @@ class ReconciliationWorker:
                             authoritative=True,
                         )
                         repair = {
-                            "type": "resolved_loser_full_balance_terminal",
+                            "type": (
+                                "resolved_loser_held_half_terminal"
+                                if held_half_after_exit
+                                and not never_partially_exited
+                                else "resolved_loser_full_balance_terminal"
+                            ),
                             "position_id": local["position_id"],
                             "token_id": token_id,
                             "before_state": local_state,
