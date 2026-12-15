@@ -135,7 +135,8 @@ def test_order_book_snapshot_delta_delete_duplicate_out_of_order_reconnect_two_t
 
 
 def test_all_in_rounding_fees_and_minimum():
-    budget = AllInBudget(Decimal("8"))
+    assert AllInBudget().sdk_buy_parameters() == {"amount": "9.88", "max_spend": "12"}
+    budget = AllInBudget(Decimal("8"), Decimal("10"))
     assert budget.sdk_buy_parameters() == {"amount": "7.6", "max_spend": "8"}
     assert AllInBudget(Decimal("8"), Decimal("8")).sdk_buy_parameters() == {
         "amount": "6.08", "max_spend": "8",
@@ -670,7 +671,7 @@ def test_exposure_cap_across_events_and_dust_exception():
     temp, _base, strategy = build_repo()
     try:
         reserve_and_open(
-            strategy, event="one", shares=Decimal("9"), cost_all_in=Decimal("8")
+            strategy, event="one", shares=Decimal("13"), cost_all_in=Decimal("12")
         )
         decision = choose_entry(
             updates=[{"asset_id": "yes", "best_ask": "0.74"}], yes_token_id="yes",

@@ -1,6 +1,7 @@
-"""Split exits (2026-12-13): every entry buys 10 shares; 5 are held to
-resolution, the other 5 are managed by the historical STOP 0.66 / EMERGENCY
-0.60 / TP 0.96 exits. No invalid-entry liquidation. LIVE_SPLIT_EXIT_ENABLED=0
+"""Split exits: every entry buys 13 shares (2026-12-15; 10 since
+2026-12-13); 5 are managed by the historical STOP 0.66 / EMERGENCY 0.60 /
+TP 0.96 exits and every other share is held to resolution. A partial entry
+fill still sells 5 when it can (fill >= 5) and holds the rest. No invalid-entry liquidation. LIVE_SPLIT_EXIT_ENABLED=0
 is the kill switch back to holding everything.
 """
 
@@ -18,12 +19,13 @@ from test_latched_market_exit import (
 
 SPLIT = {"hold_to_resolution": True, "split_exit_enabled": True}
 HOLD_ONLY = {"hold_to_resolution": True, "split_exit_enabled": False}
-TEN = Decimal("10")
+THIRTEEN = Decimal("13")
+EIGHT = Decimal("8")
 FIVE = Decimal("5")
 
 
 def _split_case(name, **kwargs):
-    kwargs.setdefault("shares", TEN)
+    kwargs.setdefault("shares", THIRTEEN)
     kwargs.setdefault("minimum", FIVE)
     kwargs.setdefault("config_overrides", SPLIT)
     return _case(name, **kwargs)
@@ -39,22 +41,26 @@ def _supervise(runtime):
 def test_reserve_and_managed_shares():
     temp, _base, _repo, runtime, position = _split_case("split-reserve")
     try:
-        assert runtime._split_hold_reserve(position) == FIVE
+        assert runtime._split_hold_reserve(position) == EIGHT
         assert runtime._split_managed_shares(position) == FIVE
-        for acquired, managed in (("9.99", "0"), ("9", "0"), ("10", "5"), ("10.5", "5.5")):
+        for acquired, managed, held in (
+            ("13.351351", "5", "8.351351"), ("13", "5", "8"), ("9", "5", "4"),
+            ("5", "5", "0"), ("4.99", "0", "4.99"),
+        ):
             p = {**position, "acquired_shares_text": acquired, "remaining_shares_text": acquired}
             assert runtime._split_managed_shares(p) == Decimal(managed), acquired
-        # after the managed slice is sold only the held 5 remain
-        sold = {**position, "remaining_shares_text": "5"}
+            assert runtime._split_hold_reserve(p) == Decimal(held), acquired
+        # after the managed 5 are sold only the held 8 remain
+        sold = {**position, "remaining_shares_text": "8"}
         assert runtime._split_managed_shares(sold) == 0
-        # a partial stop fill leaves less than the minimum: it is held too
-        partial = {**position, "remaining_shares_text": "7"}
+        # a partial stop fill (3 of 5) leaves 2 managed, below the minimum: held
+        partial = {**position, "remaining_shares_text": "10"}
         assert runtime._split_managed_shares(partial) == 0
     finally:
         temp.cleanup()
 
 
-def test_stop_sells_only_the_managed_five_then_holds():
+def test_stop_sells_only_the_managed_five_then_holds_eight():
     temp, base, repo, runtime, position = _split_case("split-stop")
     try:
         _manage(runtime, _book(position["token_id"], "0.66", [("0.66", "10")]), "stop")
@@ -63,20 +69,20 @@ def test_stop_sells_only_the_managed_five_then_holds():
         assert Decimal(intents[0]["requested_shares_text"]) == FIVE
         assert Decimal(intents[0]["filled_shares_text"]) == FIVE
         current = repo.position_for_token(position["token_id"])
-        assert Decimal(current["remaining_shares_text"]) == FIVE
+        assert Decimal(current["remaining_shares_text"]) == EIGHT
 
         _supervise(runtime)  # managed slice done -> back to plain hold
         current = repo.position_for_token(position["token_id"])
         assert current["state"] == "OPEN"
         assert current["stop_stage"] == 0
-        assert Decimal(current["remaining_shares_text"]) == FIVE
+        assert Decimal(current["remaining_shares_text"]) == EIGHT
 
-        # the held 5 never get sold, however far the bid falls
+        # the held 8 never get sold, however far the bid falls
         for label, bid in (("0.60", "0.60"), ("0.20", "0.20")):
             _manage(runtime, _book(position["token_id"], bid, [(bid, "10")]), label)
             _supervise(runtime)
         assert len(_exit_intents(base, position["position_id"])) == 1
-        assert Decimal(repo.position_for_token(position["token_id"])["remaining_shares_text"]) == FIVE
+        assert Decimal(repo.position_for_token(position["token_id"])["remaining_shares_text"]) == EIGHT
     finally:
         temp.cleanup()
 
@@ -99,13 +105,26 @@ def test_kill_switch_holds_everything():
         assert _exit_intents(base, position["position_id"]) == []
         current = repo.position_for_token(position["token_id"])
         assert current["state"] == "OPEN" and current["stop_stage"] == 0
-        assert Decimal(current["remaining_shares_text"]) == TEN
+        assert Decimal(current["remaining_shares_text"]) == THIRTEEN
     finally:
         temp.cleanup()
 
 
-def test_partial_entry_fill_below_ten_is_held_entirely():
+def test_partial_entry_fill_still_sells_five_and_holds_the_rest():
     temp, base, repo, runtime, position = _split_case("split-partial", shares=Decimal("9"))
+    try:
+        _manage(runtime, _book(position["token_id"], "0.50", [("0.50", "10")]), "crash")
+        intents = _exit_intents(base, position["position_id"])
+        assert intents and all(Decimal(i["requested_shares_text"]) == FIVE for i in intents)
+        assert Decimal(
+            repo.position_for_token(position["token_id"])["remaining_shares_text"]
+        ) == Decimal("4")
+    finally:
+        temp.cleanup()
+
+
+def test_entry_fill_below_minimum_is_held_entirely():
+    temp, base, repo, runtime, position = _split_case("split-tiny", shares=Decimal("4.9"))
     try:
         _manage(runtime, _book(position["token_id"], "0.50", [("0.50", "10")]), "crash")
         assert _exit_intents(base, position["position_id"]) == []
@@ -121,7 +140,7 @@ def test_partial_entry_fill_below_ten_is_held_entirely():
 def test_take_profit_is_placed_for_the_managed_five_only():
     adapter = RecordingSellAdapter()
     temp, _base, repo, runtime, position = _split_case(
-        "split-tp", paper=False, adapter=adapter, reconciliation=_ok_reconcile, sellable=TEN,
+        "split-tp", paper=False, adapter=adapter, reconciliation=_ok_reconcile, sellable=THIRTEEN,
     )
     try:
         asyncio.run(runtime._ensure_take_profit(position))
@@ -136,8 +155,8 @@ def test_take_profit_is_placed_for_the_managed_five_only():
 def test_no_take_profit_when_nothing_is_managed():
     adapter = RecordingSellAdapter()
     temp, _base, _repo, runtime, position = _split_case(
-        "split-tp-9", paper=False, adapter=adapter, reconciliation=_ok_reconcile,
-        sellable=Decimal("9"), shares=Decimal("9"),
+        "split-tp-small", paper=False, adapter=adapter, reconciliation=_ok_reconcile,
+        sellable=Decimal("4.9"), shares=Decimal("4.9"),
     )
     try:
         asyncio.run(runtime._ensure_take_profit(position))
@@ -163,9 +182,9 @@ def test_filled_take_profit_returns_the_rest_to_hold():
         _supervise(runtime)
         current = repo.position_for_token(position["token_id"])
         assert current["state"] == "OPEN"
-        assert Decimal(current["remaining_shares_text"]) == FIVE
+        assert Decimal(current["remaining_shares_text"]) == EIGHT
         assert not current.get("tp_intent_id")
-        # no new TP and no stop for the held 5
+        # no new TP and no stop for the held 8
         _manage(runtime, _book(position["token_id"], "0.50", [("0.50", "10")]), "after-tp")
         assert _exit_intents(base, position["position_id"]) == []
     finally:
@@ -178,7 +197,7 @@ def test_live_stop_sell_request_is_five_shares():
     })
     temp, base, repo, runtime, position = _split_case(
         "split-live-stop", paper=False, adapter=adapter, reconciliation=_ok_reconcile,
-        sellable=TEN,
+        sellable=THIRTEEN,
     )
     try:
         _manage(runtime, _book(position["token_id"], "0.65", [("0.65", "10")]), "live-stop")
@@ -219,7 +238,7 @@ def test_new_position_already_below_stop_latches_the_managed_slice():
 def test_operator_emergency_close_still_sells_everything():
     temp, base, repo, runtime, position = _split_case("split-operator")
     try:
-        book = _book(position["token_id"], "0.50", [("0.50", "10")])
+        book = _book(position["token_id"], "0.50", [("0.50", "20")])
 
         async def close():
             await runtime._refresh_hot_state_once()

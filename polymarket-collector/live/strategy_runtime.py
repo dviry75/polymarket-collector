@@ -17,6 +17,7 @@ from .btc_reference_feed import BtcReferenceProvider
 from .btc_reference_recorder import BtcReferenceRecorder
 from .config import LiveConfig
 from .entry_liquidity import EntryLiquidityCollector
+from .position_excursion import PositionExcursionTracker
 from .exit_forensics import ExitEvidenceCollector
 from .exit_supervision import ExitSupervisionTracker
 from .order_book import canonical_decimal, decimal_value
@@ -52,9 +53,9 @@ CRITICAL_ALIGNMENT_GRACE_SECONDS = 0.25
 # Losing trades allowed per Jerusalem day (weekday() -> cap): Friday 2.
 DAILY_LOSING_TRADE_LIMITS = {4: 2}
 DEFAULT_DAILY_LOSING_TRADE_LIMIT = 4
-# Cost of one losing trade: a 10-share entry at the 0.76 max price that
-# resolves against us (10 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
-LOSING_TRADE_COST_USD = Decimal("7.60")
+# Cost of one losing trade: a 13-share entry at the 0.76 max price that
+# resolves against us (13 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
+LOSING_TRADE_COST_USD = Decimal("9.88")
 # Position states a split position returns to "held" from once its managed
 # shares are gone (sold by STOP / EMERGENCY / TP, or below the minimum order).
 SPLIT_RETURN_TO_HOLD_STATES = frozenset({"EXITING", "TP_OPEN"})
@@ -208,6 +209,31 @@ class LiveStrategyRuntime:
         )
         self._btc_feed_task = None
         self._btc_writer_task = None
+        # Position excursion: measurement only, a low-priority 0.5 s sampler
+        # over RAM (hot-state positions, market-WS book, BTC buffer); one
+        # timeline row per position after its market closes, written in a
+        # worker thread. Never on the BUY path.
+        self._excursion = PositionExcursionTracker(
+            repo=strategy_repo,
+            positions=self._excursion_positions,
+            market=lambda condition_id: (
+                self._market_provider(condition_id)
+                if self._market_provider is not None else None
+            ),
+            side_outcome=lambda market, side: (
+                self._btc.side_outcome(market, side) if self._btc is not None else None
+            ),
+            book=lambda token_id: (
+                self._exit_book_provider(token_id)
+                if self._exit_book_provider is not None else None
+            ),
+            btc=lambda: self._btc.provider if self._btc is not None else None,
+            logger=logging.getLogger(f"{__name__}.position_excursion"),
+        )
+        self._excursion_task: asyncio.Task[Any] | None = None
+        self._excursion_enabled = bool(
+            getattr(config, "position_excursion_enabled", False)
+        )
         # P0-C/D: positions already published into hot state, and those still
         # awaiting their first current-state exit evaluation.
         self._known_position_ids: set[str] = set()
@@ -340,6 +366,16 @@ class LiveStrategyRuntime:
         """No TP / STOP / EMERGENCY / invalid-entry exits: hold to resolution."""
         return bool(getattr(getattr(self, "config", None), "hold_to_resolution", False))
 
+    def _excursion_positions(self) -> list[dict[str, Any]]:
+        """Hot-state positions (RAM) for the excursion sampler."""
+        positions_by_token = self._hot_state.get("positions_by_token") or {}
+        return [
+            position
+            for token_positions in positions_by_token.values()
+            for position in token_positions
+            if isinstance(position, dict)
+        ]
+
     def _split_exits(self) -> bool:
         """Hold-to-resolution with a managed slice (LIVE_SPLIT_EXIT_ENABLED).
 
@@ -351,38 +387,49 @@ class LiveStrategyRuntime:
             getattr(config, "split_exit_enabled", False)
         )
 
-    def _split_hold_reserve(self, position: dict[str, Any]) -> Decimal:
-        """Shares of this position that are always held to resolution.
+    def _split_managed_target(self, position: dict[str, Any]) -> Decimal:
+        """Shares of this entry the STOP / EMERGENCY / TP exits manage.
 
-        ``split_hold_shares`` (5) of the acquired shares are held. The rest is
-        managed only if it is at least the exchange minimum order; a smaller
-        rest (a partial entry fill) is held too.
+        ``split_managed_shares`` (5) whenever the entry filled at least the
+        exchange minimum; every other share is held to resolution. A fill
+        below the minimum cannot be sold at all: 0 (all held).
         """
         acquired = (
             decimal_value(position.get("acquired_shares_text")) or Decimal("0")
         )
-        hold = decimal_value(
-            getattr(getattr(self, "config", None), "split_hold_shares", None)
+        target = decimal_value(
+            getattr(getattr(self, "config", None), "split_managed_shares", None)
         )
-        if hold is None:
-            hold = Decimal("5")
+        if target is None:
+            target = Decimal("5")
         minimum = self._min_order(str(position.get("condition_id") or ""))
-        if acquired - hold < minimum:
-            return acquired
-        return hold
+        if acquired < minimum or acquired < target:
+            return Decimal("0")
+        return target
+
+    def _split_hold_reserve(self, position: dict[str, Any]) -> Decimal:
+        """Shares of this position that are always held to resolution."""
+        acquired = (
+            decimal_value(position.get("acquired_shares_text")) or Decimal("0")
+        )
+        return acquired - self._split_managed_target(position)
 
     def _split_managed_shares(self, position: dict[str, Any]) -> Decimal:
         """Shares the STOP / EMERGENCY / TP exits may still sell (split mode).
 
-        Remaining minus the held reserve; a managed rest below the exchange
-        minimum cannot be sold and counts as held (0 here).
+        The managed target minus what the exits already sold; a managed rest
+        below the exchange minimum cannot be sold and counts as held (0 here).
         """
         if not self._split_exits():
             return Decimal("0")
+        acquired = (
+            decimal_value(position.get("acquired_shares_text")) or Decimal("0")
+        )
         remaining = (
             decimal_value(position.get("remaining_shares_text")) or Decimal("0")
         )
-        managed = remaining - self._split_hold_reserve(position)
+        sold = max(Decimal("0"), acquired - remaining)
+        managed = min(remaining, self._split_managed_target(position) - sold)
         minimum = self._min_order(str(position.get("condition_id") or ""))
         return managed if managed >= minimum and managed > 0 else Decimal("0")
 
@@ -2639,7 +2686,7 @@ class LiveStrategyRuntime:
             reason_code="ENTRY_PRICE_EXACT", previous_state="ELIGIBLE",
             new_state="ENTRY_INTENT_RESERVED", result_status="RESERVED",
             requested_amount_text=self._entry_amount_text(), requested_shares_text=canonical_decimal(self.policy.max_shares), parameters_json={
-                "max_price": "0.76", "max_spend": "8",
+                "max_price": "0.76", "max_spend": canonical_decimal(self.policy.max_spend),
                 "max_tokens": canonical_decimal(self.policy.max_shares), "all_in": True,
                 "frame_hash": frame_hash,
             },
@@ -5920,6 +5967,13 @@ class LiveStrategyRuntime:
                 self._exit_evidence.run(self._stop),
                 name="strategy-exit-evidence",
             )
+        if self._excursion_enabled and (
+            self._excursion_task is None or self._excursion_task.done()
+        ):
+            self._excursion_task = asyncio.create_task(
+                self._excursion.run(self._stop),
+                name="strategy-position-excursion",
+            )
         if self._entry_liquidity_enabled and (
             self._entry_liquidity_task is None
             or self._entry_liquidity_task.done()
@@ -5984,6 +6038,14 @@ class LiveStrategyRuntime:
                 self._exit_evidence.drain_pending()
             except Exception:
                 pass
+
+        if self._excursion_task:
+            self._excursion_task.cancel()
+            try:
+                await self._excursion_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._excursion_task = None
 
         if self._entry_liquidity_task:
             self._entry_liquidity.wakeup.set()
@@ -6155,6 +6217,7 @@ class LiveStrategyRuntime:
                 "inflight": len(self._targeted_reconciliation_tasks),
             },
             "entry_liquidity": self._entry_liquidity.stats(),
+            "position_excursion": self._excursion.stats(),
             "frame_queue_depth": len(self._pending_frames),
             "frames_coalesced": self.frames_coalesced,
             "frames_dropped": self.frames_dropped,

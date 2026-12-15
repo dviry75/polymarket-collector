@@ -311,6 +311,12 @@ class BtcReferenceState:
             return None
         return self._ticks[index]
 
+    def ticks_between(self, start_ms: int, end_ms: int) -> list[BtcTick]:
+        """Buffered ticks with payload timestamp in [start_ms, end_ms]."""
+        lo = bisect.bisect_left(self._keys, int(start_ms))
+        hi = bisect.bisect_right(self._keys, int(end_ms))
+        return list(self._ticks[lo:hi])
+
     def window_stats(self, window_start: int) -> dict[str, int]:
         stats = self._window_stats.get(int(window_start)) or {}
         return {"gaps": int(stats.get("gaps", 0)), "stalls": int(stats.get("stalls", 0))}
@@ -361,6 +367,9 @@ class BtcReferenceProvider:
 
     def price_at(self, ts_ms: int) -> BtcTick | None:
         return self.state.price_at(ts_ms)
+
+    def ticks_between(self, start_ms: int, end_ms: int) -> list[BtcTick]:
+        return self.state.ticks_between(start_ms, end_ms)
 
     def twap_current(self) -> BtcTick | None:
         return self.twap_state.current()
