@@ -36,13 +36,16 @@ RED = "C62828"
 TABLE_COLUMNS = (
     "#", "התחלה", "סיום", "שוק", "טוקן", "פעולות", "פיצול", "קנייה $", "מחיר קנייה",
     "מכירה $", "מחיר מכירה", "עמלות", "תזרים", "נזילות כניסה", "BTC בכניסה",
-    "BTC ביציאה", "תוצאת שוק", "סטטוס",
+    "BTC ביציאה", "מחיר נמוך", "מכירה כשנגדנו (5)", "BTC הכי נגדנו",
+    "תוצאת שוק", "סטטוס",
 )
 # Tooltip detail from the dashboard, as plain columns.
 EXTRA_COLUMNS = (
     "BTC לטובת העסקה בכניסה", "BTC לטובת העסקה ביציאה", "BTC פתיחה (price to beat)",
     "BTC בכניסה (מחיר)", "BTC ביציאה (מחיר)", "סוג יציאה BTC", "שער BTC",
     "סטטוס (קוד)", "מצב", "Event Slug",
+    "מחיר נמוך - שעה", "מכירה כשנגדנו - שעה", "מכירה כשנגדנו - BTC",
+    "BTC הכי נגדנו (מחיר)", "BTC הכי נגדנו - שעה",
 )
 COLUMNS = TABLE_COLUMNS + EXTRA_COLUMNS
 
@@ -206,6 +209,8 @@ def table_row(item: dict[str, Any]) -> dict[str, tuple[Any, str]]:
     outcome, outcome_tone = market_result(item)
     status, status_tone, status_code = deal_status(item)
     gate = _text(btc.get("btc_gate_reason"))
+    excursion = item.get("excursion") if isinstance(item.get("excursion"), dict) else {}
+    extreme = _num(excursion.get("btc_extreme_delta_usd"))
     mode = _text(btc.get("btc_gate_mode"))
 
     def tone_of(value: float | None) -> str:
@@ -229,6 +234,9 @@ def table_row(item: dict[str, Any]) -> dict[str, tuple[Any, str]]:
         "נזילות כניסה": (liquidity, liquidity_tone),
         "BTC בכניסה": (entry_move, tone_of(entry_move)),
         "BTC ביציאה": (exit_move, tone_of(exit_move)),
+        "מחיר נמוך": (_num(excursion.get("min_bid")), ""),
+        "מכירה כשנגדנו (5)": (_num(excursion.get("worst_sell5_vwap")), ""),
+        "BTC הכי נגדנו": (extreme, tone_of(extreme)),
         "תוצאת שוק": (outcome, outcome_tone),
         "סטטוס": (status, status_tone),
         "BTC לטובת העסקה בכניסה": (_num(btc.get("btc_entry_directional_delta_usd")), ""),
@@ -241,6 +249,11 @@ def table_row(item: dict[str, Any]) -> dict[str, tuple[Any, str]]:
         "סטטוס (קוד)": (status_code, ""),
         "מצב": (_text(item.get("state")), ""),
         "Event Slug": (_text(item.get("event_slug")), ""),
+        "מחיר נמוך - שעה": (_local(excursion.get("min_bid_at")), ""),
+        "מכירה כשנגדנו - שעה": (_local(excursion.get("worst_sell5_at")), ""),
+        "מכירה כשנגדנו - BTC": (_num(excursion.get("worst_sell5_btc_price")), ""),
+        "BTC הכי נגדנו (מחיר)": (_num(excursion.get("btc_extreme_price")), ""),
+        "BTC הכי נגדנו - שעה": (_local(excursion.get("btc_extreme_at")), ""),
     }
 
 

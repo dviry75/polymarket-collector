@@ -928,6 +928,50 @@ class DashboardReadModel:
             if btc.get("btc_open_price") is None:
                 btc["btc_open_price"] = open_twap
 
+    def _excursion_enrichment(
+        self, event_slugs: list[Any]
+    ) -> dict[str, dict[str, Any]]:
+        """Per-deal excursion measured by the trader (POSITION_EXCURSION
+        timeline rows, one per position, since 2026-12-15): lowest bid,
+        worst 5-share sale while BTC was against us, BTC's furthest point
+        against us. Uses the timeline (event_id) index."""
+        slugs = [str(s) for s in dict.fromkeys(event_slugs) if s]
+        if not slugs:
+            return {}
+        placeholders = ",".join("?" for _ in slugs)
+        rows = self._all(
+            f"""
+            SELECT event_id, parameters_json FROM live_audit_timeline
+            WHERE event_id IN ({placeholders}) AND reason_code='POSITION_EXCURSION'
+            ORDER BY id
+            """,
+            tuple(slugs),
+        )
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                params = json.loads(row.get("parameters_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(params, dict):
+                continue
+            out[str(row.get("event_id"))] = {
+                "min_bid": number_value(params.get("min_bid")),
+                "min_bid_at": params.get("min_bid_at"),
+                "worst_sell5_vwap": number_value(params.get("worst_sell5_vwap")),
+                "worst_sell5_at": params.get("worst_sell5_at"),
+                "worst_sell5_btc_price": number_value(params.get("worst_sell5_btc_price")),
+                "worst_sell5_method": params.get("worst_sell5_method"),
+                "sell_size": number_value(params.get("sell_size")),
+                "btc_extreme_delta_usd": number_value(params.get("btc_extreme_delta_usd")),
+                "btc_extreme_price": number_value(params.get("btc_extreme_price")),
+                "btc_extreme_at": params.get("btc_extreme_at"),
+                "btc_open_price": number_value(params.get("btc_open_price")),
+                "against_samples": params.get("against_samples"),
+                "samples": params.get("samples"),
+            }
+        return out
+
     def _exit_purpose_enrichment(
         self, condition_ids: list[str]
     ) -> dict[str, dict[str, float]]:
@@ -1057,6 +1101,7 @@ class DashboardReadModel:
         btc_enrichment = self._btc_enrichment([row.get("event_slug") for row in rows])
         outcome_enrichment = self._market_outcome_enrichment(condition_ids)
         exit_purposes = self._exit_purpose_enrichment(condition_ids)
+        excursions = self._excursion_enrichment([row.get("event_slug") for row in rows])
         items = []
         for row in rows:
             buy_size = float(row.get("buy_size") or 0.0)
@@ -1093,6 +1138,7 @@ class DashboardReadModel:
             item.update(enrichment.get(row.get("condition_id"), {}))
             item.update(entry_enrichment.get(row.get("condition_id"), {}))
             item.update(btc_enrichment.get(row.get("event_slug"), {}))
+            item["excursion"] = excursions.get(row.get("event_slug"))
             item["split"] = deal_split_view(
                 item, exit_purposes.get(row.get("condition_id"), {})
             )
