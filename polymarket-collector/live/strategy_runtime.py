@@ -56,6 +56,8 @@ DEFAULT_DAILY_LOSING_TRADE_LIMIT = 4
 # Cost of one losing trade: a 13-share entry at the 0.76 max price that
 # resolves against us (13 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
 LOSING_TRADE_COST_USD = Decimal("9.88")
+# Below this, acquired - remaining is exchange balance rounding, not a sale.
+SPLIT_SOLD_DUST_TOLERANCE = Decimal("0.01")
 # Position states a split position returns to "held" from once its managed
 # shares are gone (sold by STOP / EMERGENCY / TP, or below the minimum order).
 SPLIT_RETURN_TO_HOLD_STATES = frozenset({"EXITING", "TP_OPEN"})
@@ -429,6 +431,12 @@ class LiveStrategyRuntime:
             decimal_value(position.get("remaining_shares_text")) or Decimal("0")
         )
         sold = max(Decimal("0"), acquired - remaining)
+        # Reconciliation rounds the local fill to the exchange's 4-decimal
+        # balance (13.722221 -> 13.7222). That rounding is not a sale: without
+        # this tolerance the managed slice became 4.99998 < 5 and STOP / TP
+        # stopped protecting the position (btc-updown-5m-1797403800).
+        if sold < SPLIT_SOLD_DUST_TOLERANCE:
+            sold = Decimal("0")
         managed = min(remaining, self._split_managed_target(position) - sold)
         minimum = self._min_order(str(position.get("condition_id") or ""))
         return managed if managed >= minimum and managed > 0 else Decimal("0")

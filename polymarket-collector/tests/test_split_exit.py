@@ -277,3 +277,34 @@ def test_v2_stop_sell_of_five_reaches_the_exchange():
         assert client.balance_calls[0]["asset_type"] == "CONDITIONAL-V2"
     finally:
         temporary.cleanup()
+
+
+def test_reconciliation_rounding_dust_still_sells_the_managed_five():
+    """btc-updown-5m-1797403800 (deal 1198, 2026-12-16): the entry filled
+    13.722221, reconciliation rounded the balance to 13.7222 and the 0.000021
+    gap read as "already sold" -> 4.999979 managed < 5 -> no STOP at all."""
+    temp, base, repo, runtime, position = _split_case(
+        "split-dust", shares=Decimal("13.722221"),
+    )
+    try:
+        p = {**position, "acquired_shares_text": "13.722221", "remaining_shares_text": "13.7222"}
+        assert runtime._split_managed_shares(p) == FIVE
+        assert runtime._split_can_exit(p)
+        assert not runtime._exits_blocked(p)
+        # a real partial sale is still counted
+        real = {**position, "acquired_shares_text": "13.722221", "remaining_shares_text": "12.722221"}
+        assert runtime._split_managed_shares(real) == 0
+
+        with base.connect() as conn:
+            conn.execute(
+                "UPDATE live_strategy_positions SET remaining_shares_text='13.7222', "
+                "sellable_shares_text='13.7222' WHERE position_id=?",
+                (position["position_id"],),
+            )
+        asyncio.run(runtime._refresh_hot_state_once())
+        _manage(runtime, _book(position["token_id"], "0.40", [("0.40", "20")]), "dust-stop")
+        intents = _exit_intents(base, position["position_id"])
+        assert [i["purpose"] for i in intents] == ["STOP_066"]
+        assert Decimal(intents[0]["requested_shares_text"]) == FIVE
+    finally:
+        temp.cleanup()
