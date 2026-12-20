@@ -1,5 +1,6 @@
 """Daily cash-flow cap: stop entries once the day is down by the cost of
-N losing trades (Friday 2, Monday-Thursday 4; one losing trade = 13 x 0.76 = $9.88).
+N losing trades (Friday 2, Monday-Thursday 4; one losing trade = 8 x 0.76 = $6.08). Friday has no entries
+since 2026-12-20 (closed all day), the Friday limit is kept for completeness).
 
 Wins offset losses (15 wins and 2 losses keep trading). Only trades whose
 result is known count. Resets at midnight Asia/Jerusalem.
@@ -17,7 +18,7 @@ from live.strategy_runtime import LiveStrategyRuntime
 from test_live_full_strategy import build_repo
 
 J = ZoneInfo("Asia/Jerusalem")
-SHARES, PRICE, FEE = "13.351351", "0.74", "0.128440"   # cost 10.01 with fee
+SHARES, PRICE, FEE = "8.216216", "0.74", "0.079040"   # cost 6.16 with fee
 
 
 def _trade(base, event, opened_at_utc, *, won=None, sell_price=None, shares=SHARES):
@@ -33,7 +34,7 @@ def _trade(base, event, opened_at_utc, *, won=None, sell_price=None, shares=SHAR
             "INSERT INTO live_strategy_positions(position_id,event_id,condition_id,token_id,outcome,"
             "state,acquired_shares_text,remaining_shares_text,sellable_shares_text,"
             "average_entry_price_text,cost_all_in_text,entry_fees_text,created_at,updated_at)"
-            " VALUES(?,?,?,?,'YES','OPEN',?,?,?,?,'10.01',?,?,?)",
+            " VALUES(?,?,?,?,'YES','OPEN',?,?,?,?,'6.16',?,?,?)",
             (position_id, event, cond, token, shares, shares, shares, PRICE, FEE,
              opened_at_utc, opened_at_utc),
         )
@@ -47,7 +48,7 @@ def _trade(base, event, opened_at_utc, *, won=None, sell_price=None, shares=SHAR
                 "position_id,action,purpose,token_id,side,state,order_type,requested_amount_text,"
                 "requested_shares_text,price_limit_text,max_spend_text,filled_shares_text,"
                 "average_price_text,fee_text,remaining_shares_text,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,'YES','FILLED','FAK','9.88',?,?,'12',?,?,?,'0',?,?)",
+                " VALUES(?,?,?,?,?,?,?,?,'YES','FILLED','FAK','6.08',?,?,'8',?,?,?,'0',?,?)",
                 (intent_id, intent_id, event, cond, position_id, action,
                  "ENTRY" if action == "ENTRY" else "STOP_066", token, qty, price, qty, price, fee,
                  opened_at_utc, opened_at_utc),
@@ -91,8 +92,8 @@ def test_friday_stops_after_two_losses_without_wins():
         status = runtime.daily_losing_trades_status(friday)
         assert not status["allowed"]
         assert status["reason"] == "DAILY_LOSING_TRADES_LIMIT"
-        assert status["threshold_usd"] == "-19.76"
-        assert Decimal(status["cash_flow_usd"]) == Decimal("-20.02")
+        assert status["threshold_usd"] == "-12.16"
+        assert Decimal(status["cash_flow_usd"]) == Decimal("-12.32")
     finally:
         temp.cleanup()
 
@@ -123,7 +124,7 @@ def test_weekday_cap_is_four_losing_trades_of_cash():
         assert runtime.daily_losing_trades_status(tuesday)["allowed"]
         _trade(base, "tue-l3", "2026-12-01T21:10:00+00:00", won=False)  # 23:10 local
         status = runtime.daily_losing_trades_status(tuesday)
-        assert status["threshold_usd"] == "-39.52" and not status["allowed"]
+        assert status["threshold_usd"] == "-24.32" and not status["allowed"]
     finally:
         temp.cleanup()
 
@@ -132,12 +133,12 @@ def test_sold_trades_count_their_sell_proceeds():
     temp, base, runtime = _runtime()
     friday = datetime(2026, 12, 4, 12, 0, tzinfo=J)
     try:
-        # Two stopped trades sold at 0.62 lose about $1.78 each: far from -$19.76.
+        # Two stopped trades sold at 0.62 lose about $1.12 each: far from -$12.16.
         _trade(base, "stop-1", "2026-12-04T06:00:00+00:00", sell_price="0.62")
         _trade(base, "stop-2", "2026-12-04T07:00:00+00:00", sell_price="0.62")
         status = runtime.daily_losing_trades_status(friday)
         assert status["losses"] == 2 and status["allowed"]
-        assert Decimal("-3.7") < Decimal(status["cash_flow_usd"]) < Decimal("-3.4")
+        assert Decimal("-2.4") < Decimal(status["cash_flow_usd"]) < Decimal("-2.1")
     finally:
         temp.cleanup()
 

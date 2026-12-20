@@ -53,9 +53,9 @@ CRITICAL_ALIGNMENT_GRACE_SECONDS = 0.25
 # Losing trades allowed per Jerusalem day (weekday() -> cap): Friday 2.
 DAILY_LOSING_TRADE_LIMITS = {4: 2}
 DEFAULT_DAILY_LOSING_TRADE_LIMIT = 4
-# Cost of one losing trade: a 13-share entry at the 0.76 max price that
-# resolves against us (13 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
-LOSING_TRADE_COST_USD = Decimal("9.88")
+# Cost of one losing trade: an 8-share entry at the 0.76 max price that
+# resolves against us (8 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
+LOSING_TRADE_COST_USD = Decimal("6.08")
 # Below this, acquired - remaining is exchange balance rounding, not a sale.
 SPLIT_SOLD_DUST_TOLERANCE = Decimal("0.01")
 # Position states a split position returns to "held" from once its managed
@@ -616,9 +616,10 @@ class LiveStrategyRuntime:
 
     @staticmethod
     def entry_schedule_status(at: datetime | None = None) -> dict[str, Any]:
-        """Entries: Mon-Fri, closed 14:00-23:00 (Asia/Jerusalem).
+        """Entries: Mon-Thu, closed 14:00-23:00 (Asia/Jerusalem).
 
-        Saturday and Sunday are closed all day. A date in
+        Friday, Saturday and Sunday are closed all day (Friday since
+        2026-12-20). A date in
         ``unrestricted_dates`` is open all day (no weekend, no hour stop).
         Exits are never affected by the schedule. The daily cap on losing
         trades is a separate gate (``daily_losing_trades_status``).
@@ -634,12 +635,13 @@ class LiveStrategyRuntime:
         unrestricted_date = local.date().isoformat() in unrestricted_dates
         # Python weekday(): Mon=0 .. Fri=4, Sat=5, Sun=6.
         weekend = local.weekday() >= 5 and not unrestricted_date
+        friday = local.weekday() == 4 and not unrestricted_date
         weekday_hours = (
-            local.weekday() <= 4
+            local.weekday() <= 3
             and 14 <= local.hour < 23
             and not unrestricted_date
         )
-        inactive = weekend or weekday_hours
+        inactive = weekend or friday or weekday_hours
         status: dict[str, Any] = {
             "allowed": not inactive,
             "reason": "ENTRY_SCHEDULE_INACTIVE" if inactive else "ENTRY_SCHEDULE_ACTIVE",
@@ -647,7 +649,9 @@ class LiveStrategyRuntime:
             "local_time": local.isoformat(),
         }
         if inactive:
-            status["inactive_cause"] = "WEEKEND" if weekend else "WEEKDAY_14_23"
+            status["inactive_cause"] = (
+                "WEEKEND" if weekend else "FRIDAY" if friday else "WEEKDAY_14_23"
+            )
         return status
 
     def set_market_freshness_provider(

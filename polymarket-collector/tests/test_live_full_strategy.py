@@ -135,7 +135,7 @@ def test_order_book_snapshot_delta_delete_duplicate_out_of_order_reconnect_two_t
 
 
 def test_all_in_rounding_fees_and_minimum():
-    assert AllInBudget().sdk_buy_parameters() == {"amount": "9.88", "max_spend": "12"}
+    assert AllInBudget().sdk_buy_parameters() == {"amount": "6.08", "max_spend": "8"}
     budget = AllInBudget(Decimal("8"), Decimal("10"))
     assert budget.sdk_buy_parameters() == {"amount": "7.6", "max_spend": "8"}
     assert AllInBudget(Decimal("8"), Decimal("8")).sdk_buy_parameters() == {
@@ -3790,7 +3790,7 @@ def test_entry_schedule_is_unrestricted_on_2026_11_26_only():
         )["allowed"]
 
 
-def test_entry_schedule_closes_weekend_and_keeps_mon_fri_hours():
+def test_entry_schedule_closes_fri_sat_sun_and_keeps_mon_thu_hours():
     jerusalem = ZoneInfo("Asia/Jerusalem")
     allowed = lambda *args: LiveStrategyRuntime.entry_schedule_status(  # noqa: E731
         datetime(*args, tzinfo=jerusalem)
@@ -3804,18 +3804,25 @@ def test_entry_schedule_closes_weekend_and_keeps_mon_fri_hours():
     )
     assert status["reason"] == "ENTRY_SCHEDULE_INACTIVE"
     assert status["inactive_cause"] == "WEEKEND"
-    # Mon 30/11 .. Fri 4/12: open outside 14:00-23:00, closed inside it.
-    for day, month in ((30, 11), (1, 12), (2, 12), (3, 12), (4, 12)):
+    # Mon 30/11 .. Thu 3/12: open outside 14:00-23:00, closed inside it.
+    for day, month in ((30, 11), (1, 12), (2, 12), (3, 12)):
         assert allowed(2026, month, day, 0, 0)
         assert allowed(2026, month, day, 13, 59)
         assert not allowed(2026, month, day, 14, 0)
         assert not allowed(2026, month, day, 22, 59)
         assert allowed(2026, month, day, 23, 0)
     assert LiveStrategyRuntime.entry_schedule_status(
-        datetime(2026, 12, 4, 15, 0, tzinfo=jerusalem)
+        datetime(2026, 12, 3, 15, 0, tzinfo=jerusalem)
     )["inactive_cause"] == "WEEKDAY_14_23"
-    # Friday 23:59 open, Saturday 00:00 closed, Monday 00:00 open.
-    assert allowed(2026, 12, 4, 23, 59)
+    # Fri 4/12 (since 2026-12-20): closed around the clock.
+    for hour, minute in ((0, 0), (9, 30), (13, 59), (14, 0), (23, 0), (23, 59)):
+        assert not allowed(2026, 12, 4, hour, minute), (hour, minute)
+    assert LiveStrategyRuntime.entry_schedule_status(
+        datetime(2026, 12, 25, 10, 0, tzinfo=jerusalem)
+    )["inactive_cause"] == "FRIDAY"
+    # Thursday 23:59 open, Friday 00:00 closed, Saturday closed, Monday open.
+    assert allowed(2026, 12, 3, 23, 59)
+    assert not allowed(2026, 12, 4, 0, 0)
     assert not allowed(2026, 12, 5, 0, 0)
     assert allowed(2026, 12, 7, 0, 0)
     # An unrestricted date is open all day.
