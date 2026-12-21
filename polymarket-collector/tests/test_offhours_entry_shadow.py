@@ -168,3 +168,39 @@ def test_no_074_ask_writes_nothing(caplog):
     runtime._observe_entry_trigger(_frame(runtime, _event_id(90), yes_ask="0.75"))
 
     assert _offhours_lines(caplog) == []
+
+
+PROFIT_CAP = {"allowed": False, "reason": "DAILY_PROFIT_TARGET"}
+LOSS_CAP = {"allowed": False, "reason": "DAILY_LOSING_TRADES_LIMIT"}
+
+
+def test_profit_target_blocks_and_logs_the_shadow_entry(caplog):
+    """2026-12-21: after the +$12 daily profit target the real entry is
+    blocked and the shadow line says what it would have been."""
+    caplog.set_level(logging.WARNING, logger="live.strategy_runtime")
+    runtime = _runtime(schedule=OPEN, btc=FakeBtc(PASS))
+    runtime._losing_cap_status_ram = lambda: dict(PROFIT_CAP)
+    event_id = _event_id(90)
+
+    runtime._observe_entry_trigger(_frame(runtime, event_id))
+
+    assert runtime.last_error == ""
+    real = [m for m in (r.getMessage() for r in caplog.records)
+            if m.startswith("ENTRY_074 event=")]
+    assert real == [
+        f"ENTRY_074 event={event_id} outcome=BLOCKED "
+        "reason=DAILY_PROFIT_TARGET side=YES readiness=READY"
+    ]
+    [line] = _offhours_lines(caplog)
+    assert "outcome=WOULD_ENTER reason=ENTRY_PRICE_EXACT side=YES" in line
+    assert "closed=DAILY_PROFIT_TARGET" in line
+
+
+def test_loss_cap_writes_no_shadow_line(caplog):
+    caplog.set_level(logging.WARNING, logger="live.strategy_runtime")
+    runtime = _runtime(schedule=OPEN, btc=FakeBtc(PASS))
+    runtime._losing_cap_status_ram = lambda: dict(LOSS_CAP)
+
+    runtime._observe_entry_trigger(_frame(runtime, _event_id(90)))
+
+    assert _offhours_lines(caplog) == []

@@ -98,17 +98,18 @@ def test_friday_stops_after_two_losses_without_wins():
         temp.cleanup()
 
 
-def test_wins_offset_losses_fifteen_wins_two_losses_keep_trading():
+def test_wins_offset_losses_three_wins_two_losses_keep_trading():
     temp, base, runtime = _runtime()
     friday = datetime(2026, 12, 4, 23, 30, tzinfo=J)
     try:
-        for i in range(15):
+        for i in range(3):
             _trade(base, f"win-{i}", f"2026-12-04T{i:02d}:00:00+00:00", won=True)
         _trade(base, "loss-a", "2026-12-04T15:00:00+00:00", won=False)
         _trade(base, "loss-b", "2026-12-04T16:00:00+00:00", won=False)
         status = runtime.daily_losing_trades_status(friday)
-        assert (status["wins"], status["losses"]) == (15, 2)
-        assert Decimal(status["cash_flow_usd"]) > 0
+        assert (status["wins"], status["losses"]) == (3, 2)
+        # 3 x +2.06 - 2 x 6.16 = -6.15: above the Friday -12.16 cap
+        assert Decimal("-12.16") < Decimal(status["cash_flow_usd"]) < 0
         assert status["allowed"]
     finally:
         temp.cleanup()
@@ -284,5 +285,39 @@ def test_ended_market_without_a_result_counts_as_a_loss_until_resolved():
         base.mark_market_resolved(f"condition-{ended}", f"token-{ended}", "YES")
         status = runtime.daily_losing_trades_status(day)
         assert (status["losses"], status["wins"]) == (0, 1)
+    finally:
+        temp.cleanup()
+
+
+def test_profit_target_stops_entries_at_twelve_dollars(caplog):
+    """2026-12-21: once the day's settled cash flow is +$12 or more, no new
+    entries until midnight; logged once (journal + timeline)."""
+    import logging
+    caplog.set_level(logging.WARNING, logger="live.strategy_runtime")
+    temp, base, runtime = _runtime()
+    monday = datetime(2026, 12, 21, 12, 0, tzinfo=J)
+    try:
+        for i in range(5):  # 5 x +2.06 = +10.28: keep trading
+            _trade(base, f"mon-w{i}", f"2026-12-21T0{i}:00:00+00:00", won=True)
+        status = runtime.daily_losing_trades_status(monday)
+        assert status["allowed"] and status["reason"] == "ENTRY_ALLOWED"
+        assert status["profit_target_usd"] == "12"
+        _trade(base, "mon-w5", "2026-12-21T05:00:00+00:00", won=True)  # +12.34
+        status = runtime.daily_losing_trades_status(monday)
+        assert not status["allowed"]
+        assert status["reason"] == "DAILY_PROFIT_TARGET"
+        assert Decimal(status["cash_flow_usd"]) >= Decimal("12")
+        runtime.daily_losing_trades_status(monday)  # logged once per day
+        lines = [r.getMessage() for r in caplog.records
+                 if r.getMessage().startswith("DAILY_PROFIT_TARGET_REACHED")]
+        assert len(lines) == 1 and "day=2026-12-21" in lines[0]
+        with base.connect() as conn:
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM live_audit_timeline WHERE reason_code='DAILY_PROFIT_TARGET'"
+            ).fetchone()[0]
+        assert rows == 1
+        # the next day starts open again
+        tuesday = datetime(2026, 12, 22, 0, 5, tzinfo=J)
+        assert runtime.daily_losing_trades_status(tuesday)["allowed"]
     finally:
         temp.cleanup()

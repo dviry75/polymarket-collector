@@ -56,6 +56,10 @@ DEFAULT_DAILY_LOSING_TRADE_LIMIT = 4
 # Cost of one losing trade: an 8-share entry at the 0.76 max price that
 # resolves against us (8 x 0.76). Keep in step with LIVE_MAX_TRADE_TOKENS.
 LOSING_TRADE_COST_USD = Decimal("6.08")
+# Daily profit target (2026-12-21): once the day's settled cash flow reaches
+# +$12, no new entries until midnight Asia/Jerusalem. Exits are unaffected.
+DAILY_PROFIT_TARGET_USD = Decimal("12")
+DAILY_PROFIT_TARGET_REASON = "DAILY_PROFIT_TARGET"
 # Below this, acquired - remaining is exchange balance rounding, not a sale.
 SPLIT_SOLD_DUST_TOLERANCE = Decimal("0.01")
 # Position states a split position returns to "held" from once its managed
@@ -514,6 +518,9 @@ class LiveStrategyRuntime:
         Cash flow covers trades opened that day whose result is known, so wins
         offset losses: 15 wins and 2 losses keep trading. Resets at midnight
         Asia/Jerusalem.
+
+        The same cash flow also stops entries once it reaches
+        DAILY_PROFIT_TARGET_USD (+$12): reason DAILY_PROFIT_TARGET.
         """
         tz = ZoneInfo("Asia/Jerusalem")
         local = (at or datetime.now(timezone.utc)).astimezone(tz)
@@ -527,14 +534,21 @@ class LiveStrategyRuntime:
         )
         cash_flow = flow["cash_flow_usd"]
         exempt = local.date().isoformat() in DAILY_LOSING_TRADE_EXEMPT_DATES
-        allowed = exempt or cash_flow > threshold
+        loss_ok = exempt or cash_flow > threshold
+        profit_reached = cash_flow >= DAILY_PROFIT_TARGET_USD
+        allowed = loss_ok and not profit_reached
         status = {
             "allowed": allowed,
             "exempt": exempt,
-            "reason": "ENTRY_ALLOWED" if allowed else "DAILY_LOSING_TRADES_LIMIT",
+            "reason": (
+                "ENTRY_ALLOWED" if allowed
+                else DAILY_PROFIT_TARGET_REASON if profit_reached
+                else "DAILY_LOSING_TRADES_LIMIT"
+            ),
             "day": local.date().isoformat(),
             "limit": limit,
             "threshold_usd": str(threshold),
+            "profit_target_usd": str(DAILY_PROFIT_TARGET_USD),
             "cash_flow_usd": str(cash_flow.quantize(Decimal("0.01"))),
             "losses": flow["losing_trades"],
             "wins": flow["winning_trades"],
@@ -543,13 +557,23 @@ class LiveStrategyRuntime:
             noted = getattr(self, "_losing_cap_noted_days", None)
             if noted is None:
                 noted = self._losing_cap_noted_days = set()
-            if status["day"] not in noted:
-                noted.add(status["day"])
+            key = f"{status['day']}:{status['reason']}"
+            if key not in noted:
+                noted.add(key)
                 self.repo.timeline(
                     severity="WARNING", category="DECISION", component="strategy",
                     source="daily_losing_trades", requested_action="ENTRY",
-                    reason_code="DAILY_LOSING_TRADES_LIMIT", result_status="BLOCKED",
+                    reason_code=status["reason"], result_status="BLOCKED",
                     parameters_json=status,
+                )
+                logging.getLogger(__name__).warning(
+                    "%s day=%s cash_flow=%s wins=%s losses=%s threshold=%s "
+                    "profit_target=%s (no new entries until midnight Asia/Jerusalem)",
+                    "DAILY_PROFIT_TARGET_REACHED" if profit_reached
+                    else "DAILY_LOSING_TRADES_LIMIT_REACHED",
+                    status["day"], status["cash_flow_usd"], status["wins"],
+                    status["losses"], status["threshold_usd"],
+                    status["profit_target_usd"],
                 )
         return status
 
@@ -2079,8 +2103,11 @@ class LiveStrategyRuntime:
                 policy=self.policy,
             )
             reason = decision.reason
+            cap = self._losing_cap_status_ram()
             if reason == "PAUSE_ENTRIES" and not schedule["allowed"]:
                 reason = str(schedule["reason"])
+            elif reason == "PAUSE_ENTRIES" and not cap["allowed"]:
+                reason = str(cap.get("reason") or reason)
             elif reason == "MARKET_DATA_NOT_READY":
                 reason = str(readiness.get("reason") or reason)
             outcome = "WOULD_ENTER" if decision.allowed else "BLOCKED"
@@ -2101,6 +2128,15 @@ class LiveStrategyRuntime:
                     market=market, event_id=event_id, updates=updates,
                     triggers=triggers, readiness=readiness,
                     ram_state=ram_state, schedule=schedule,
+                )
+            elif cap.get("reason") == DAILY_PROFIT_TARGET_REASON:
+                # After the daily profit target: same shadow log (what the
+                # entry would have been), tagged closed=DAILY_PROFIT_TARGET.
+                self._log_offhours_entry(
+                    market=market, event_id=event_id, updates=updates,
+                    triggers=triggers, readiness=readiness,
+                    ram_state=ram_state,
+                    schedule={**schedule, "inactive_cause": DAILY_PROFIT_TARGET_REASON},
                 )
             self._note_btc_shadow(
                 market=market, event_id=event_id, triggers=triggers,
@@ -2130,9 +2166,13 @@ class LiveStrategyRuntime:
             observed_at = datetime.now(timezone.utc)
             yes_token = str(market.get("yes_token_id") or "")
             no_token = str(market.get("no_token_id") or "")
+            cap = self._losing_cap_status_ram()
             paused = (
                 ram_state["paused"]
-                or not self._losing_cap_status_ram()["allowed"]
+                or (
+                    not cap["allowed"]
+                    and cap.get("reason") != DAILY_PROFIT_TARGET_REASON
+                )
                 or (
                     self.config.execution_mode == "REAL_TRADING"
                     and not self.config.continuous_trading_enabled
