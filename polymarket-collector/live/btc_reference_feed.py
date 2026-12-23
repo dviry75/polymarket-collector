@@ -209,6 +209,8 @@ class BtcReferenceState:
         self._last_live_ts: int | None = None
         self._boundaries: dict[int, BtcTick] = {}
         self._window_stats: dict[int, dict[str, int]] = {}
+        self.expected_interval_ms = EXPECTED_TICK_INTERVAL_MS
+        self.gap_threshold_ms = GAP_THRESHOLD_MS
         self.ticks_total = 0
         self.duplicates = 0
         self.out_of_order = 0
@@ -238,9 +240,9 @@ class BtcReferenceState:
             self.out_of_order += 1
         elif self._last_live_ts is not None:
             step = ts_ms - self._last_live_ts
-            if step > GAP_THRESHOLD_MS:
+            if step > self.gap_threshold_ms:
                 self.gaps += 1
-                self.missing_ticks += max(1, round(step / EXPECTED_TICK_INTERVAL_MS) - 1)
+                self.missing_ticks += max(1, round(step / self.expected_interval_ms) - 1)
                 self._window_stat(ts_ms // 1000)["gaps"] += 1
         if not from_snapshot:
             self.ticks_total += 1
@@ -795,11 +797,198 @@ class PolyBoltProvider(RtdsChainlinkProvider):
         return got_tick
 
 
+CANDLESTICK_URL = "https://priceapi.dataengine.chain.link"
+CANDLESTICK_SYMBOL = "BTCUSD"
+CANDLESTICK_USER_AGENT = "data-streams-client/1.0"
+CANDLESTICK_TOKEN_MARGIN_SECONDS = 600
+CANDLESTICK_EXPECTED_INTERVAL_MS = 2000
+# Ticks come every ~2 s (max 4 s seen). A longer hole makes the 60 s average
+# unreliable, so no TWAP is produced for it and the gate fails closed.
+CANDLESTICK_MAX_GAP_MS = 6000
+TWAP_WINDOW_MS = 60_000
+# The stream's timestamps run ~1 s behind the official TWAP samples: averaging
+# [T-61 s, T-1 s] matched priceToBeat within $0.38 on 13/13 windows
+# (2026-12-23), against $1.34 without the shift.
+CANDLESTICK_TWAP_SHIFT_MS = 1000
+
+
+def env_candlestick_credentials() -> dict[str, str] | None:
+    """Chainlink Data Streams user name + CandleStick API key."""
+    import os
+
+    values = {
+        "login": (os.getenv("CHAINLINK_CANDLESTICK_USER") or "").strip(),
+        "password": (os.getenv("CHAINLINK_CANDLESTICK_API_KEY") or "").strip(),
+    }
+    return values if all(values.values()) else None
+
+
+def parse_candlestick_line(raw: Any) -> tuple[int, Decimal] | None:
+    """(ts_ms, price) from one streaming trade line; None for anything else."""
+    try:
+        message = json.loads(raw, parse_float=Decimal)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(message, dict) or message.get("f") != "t":
+        return None
+    if message.get("i") != CANDLESTICK_SYMBOL:
+        return None
+    price, ts = _decimal(message.get("p")), message.get("t")
+    if price is None or not price.is_finite() or price <= 0:
+        return None
+    if not isinstance(ts, int) or isinstance(ts, bool) or ts <= 0:
+        return None
+    return ts * 1000, price / FULL_ACCURACY_SCALE
+
+
+class CandlestickError(RuntimeError):
+    pass
+
+
+class CandlestickProvider(RtdsChainlinkProvider):
+    """Chainlink CandleStick API: same BTC/USD feed as the market, over HTTPS.
+
+    Added 2026-12-23 because PolyBolt refuses the Chainlink provider
+    (``chainlink_not_entitled``). It streams spot only, so the 60 s TWAP (the
+    price to beat) is computed here from the spot ticks. After a (re)connect
+    the TWAP needs 61 s of continuous ticks before a window start; without
+    them that window has no open price and the gate blocks its entries.
+    """
+
+    name = "candlestick"
+
+    def __init__(
+        self,
+        *,
+        url: str = CANDLESTICK_URL,
+        credentials: Callable[[], dict[str, str] | None] | None = None,
+        transport: Any = None,
+        **kwargs: Any,
+    ):
+        super().__init__(url=url, **kwargs)
+        self._credentials = credentials or env_candlestick_credentials
+        self._transport = transport
+        self._token = ""
+        self._token_expires = 0.0
+        for state in (self.state, self.twap_state):
+            state.expected_interval_ms = CANDLESTICK_EXPECTED_INTERVAL_MS
+            state.gap_threshold_ms = CANDLESTICK_MAX_GAP_MS
+
+    def _twap_at(self, at_ms: int) -> Decimal | None:
+        """Time-weighted spot average of the 60 s ending at ``at_ms`` - shift."""
+        end = at_ms - CANDLESTICK_TWAP_SHIFT_MS
+        start = end - TWAP_WINDOW_MS
+        first = self.state.price_at(start)
+        if first is None:
+            return None
+        ticks = [first, *self.state.ticks_between(start + 1, end)]
+        edges = [tick.ts_ms for tick in ticks] + [end]
+        if any(b - a > CANDLESTICK_MAX_GAP_MS for a, b in zip(edges, edges[1:])):
+            return None
+        total = Decimal(0)
+        for tick, upto in zip(ticks, edges[1:]):
+            total += tick.price * (upto - max(tick.ts_ms, start))
+        return (total / TWAP_WINDOW_MS).quantize(Decimal("0.00000001"))
+
+    def handle_raw(self, raw: Any) -> int:
+        parsed = parse_candlestick_line(raw)
+        if parsed is None:
+            return 0
+        ts_ms, price = parsed
+        received = self.now_ms()
+        previous = self.state.current()
+        if not self.state.ingest(ts_ms, price, received_ms=received):
+            return 0
+        if previous is not None and ts_ms < previous.ts_ms:
+            return 1
+        boundary = ts_ms // WINDOW_MS * WINDOW_MS
+        moments = [ts_ms]
+        if previous is not None and previous.ts_ms < boundary < ts_ms:
+            # The price to beat is the average exactly at the window start.
+            moments.insert(0, boundary)
+        for moment in moments:
+            average = self._twap_at(moment)
+            if average is not None:
+                self.twap_state.ingest(moment, average, received_ms=received)
+        return 1
+
+    async def _authorize(self, client: Any) -> str:
+        if self._token and time.time() < self._token_expires - CANDLESTICK_TOKEN_MARGIN_SECONDS:
+            return self._token
+        credentials = self._credentials()
+        if not credentials:
+            raise CandlestickError("CREDENTIALS_MISSING")
+        response = await client.post("/api/v1/authorize", data=credentials)
+        if response.status_code != 200:
+            raise CandlestickError(f"AUTH_HTTP_{response.status_code}")
+        try:
+            data = response.json()["d"]
+            self._token, self._token_expires = str(data["access_token"]), float(data["expiration"])
+        except (KeyError, TypeError, ValueError):
+            self._token = ""
+        if not self._token:
+            raise CandlestickError("AUTH_BAD_RESPONSE")
+        return self._token
+
+    async def _session(self, stop: asyncio.Event) -> bool:
+        import httpx
+
+        got_tick = False
+        last_progress = time.monotonic()
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.url, transport=self._transport,
+                headers={"User-Agent": CANDLESTICK_USER_AGENT},
+                timeout=httpx.Timeout(10.0, read=self.stall_seconds),
+            ) as client:
+                token = await self._authorize(client)
+                async with client.stream(
+                    "GET", "/api/v1/streaming", params={"symbol": CANDLESTICK_SYMBOL},
+                    headers={"Authorization": f"Bearer {token}"},
+                ) as response:
+                    if response.status_code != 200:
+                        if response.status_code in (401, 403):
+                            self._token = ""
+                        raise CandlestickError(f"STREAM_HTTP_{response.status_code}")
+                    self.connected = True
+                    last_progress = time.monotonic()
+                    async for line in response.aiter_lines():
+                        if stop.is_set():
+                            return got_tick
+                        if self.handle_raw(line):
+                            got_tick = True
+                            last_progress = time.monotonic()
+                        elif time.monotonic() - last_progress > self.stall_seconds:
+                            # Heartbeats only: the price itself went silent.
+                            self._note_silence(last_progress)
+                            return got_tick
+            self.last_error = "STREAM_CLOSED"
+        except httpx.ReadTimeout:
+            self._note_silence(last_progress)
+            return got_tick
+        except httpx.TransportError as exc:
+            if not got_tick:
+                raise
+            self.last_error = type(exc).__name__
+        # Dropped after a healthy run: reconnect without growing the backoff.
+        self._logger.warning("BTC_FEED_DISCONNECTED provider=%s %s", self.name, self.last_error)
+        return got_tick
+
+    def _note_silence(self, last_progress: float) -> None:
+        self.stalls += 1
+        self.state.note_stall()
+        self.last_error = "STALL"
+        self._logger.warning(
+            "BTC_FEED_STALL provider=%s silent_s=%.1f", self.name, time.monotonic() - last_progress,
+        )
+
+
 def build_btc_reference_provider(config: Any) -> BtcReferenceProvider:
     provider = str(getattr(config, "btc_feed_provider", "polybolt") or "polybolt").lower()
     offset = int(getattr(config, "btc_open_tick_max_offset_ms", 2000))
-    if provider == "polybolt":
-        return PolyBoltProvider(
+    if provider in ("polybolt", "candlestick"):
+        cls = PolyBoltProvider if provider == "polybolt" else CandlestickProvider
+        return cls(
             stall_seconds=float(getattr(config, "btc_feed_stall_seconds", 10)),
             open_tick_max_offset_ms=offset,
         )

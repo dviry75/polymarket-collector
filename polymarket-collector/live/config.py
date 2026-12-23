@@ -632,8 +632,8 @@ class LiveConfig:
             errors.append(
                 "LIVE_STOP_FORENSIC_LADDER_BUFFER_MULTIPLE must be between 1 and 10"
             )
-        if self.btc_feed_provider not in {"rtds", "polybolt"}:
-            errors.append("LIVE_BTC_FEED_PROVIDER must be rtds or polybolt")
+        if self.btc_feed_provider not in {"rtds", "polybolt", "candlestick"}:
+            errors.append("LIVE_BTC_FEED_PROVIDER must be rtds, polybolt or candlestick")
         if not 2 <= self.btc_feed_stall_seconds <= 120:
             errors.append("LIVE_BTC_FEED_STALL_SECONDS must be between 2 and 120")
         if not 0 <= self.btc_open_tick_max_offset_ms <= 10000:
