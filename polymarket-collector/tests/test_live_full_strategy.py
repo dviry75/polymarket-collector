@@ -3790,6 +3790,25 @@ def test_entry_schedule_is_unrestricted_on_2026_11_26_only():
         )["allowed"]
 
 
+def test_entry_schedule_reopens_at_20_on_2026_12_24_only():
+    jerusalem = ZoneInfo("Asia/Jerusalem")
+    allowed = lambda *args: LiveStrategyRuntime.entry_schedule_status(  # noqa: E731
+        datetime(*args, tzinfo=jerusalem)
+    )["allowed"]
+    assert allowed(2026, 12, 24, 13, 59)
+    assert not allowed(2026, 12, 24, 14, 0)
+    assert not allowed(2026, 12, 24, 19, 59)
+    for hour, minute in ((20, 0), (21, 30), (22, 59), (23, 0), (23, 59)):
+        assert allowed(2026, 12, 24, hour, minute), (hour, minute)
+    # Friday stays closed all day; the days around keep reopening at 23:00.
+    for hour in (0, 13, 20, 23):
+        assert not allowed(2026, 12, 25, hour, 0), hour
+    for day in (23, 31):
+        assert not allowed(2026, 12, day, 20, 0), day
+        assert not allowed(2026, 12, day, 22, 59), day
+        assert allowed(2026, 12, day, 23, 0), day
+
+
 def test_entry_schedule_closes_fri_sat_sun_and_keeps_mon_thu_hours():
     jerusalem = ZoneInfo("Asia/Jerusalem")
     allowed = lambda *args: LiveStrategyRuntime.entry_schedule_status(  # noqa: E731

@@ -645,6 +645,7 @@ class LiveStrategyRuntime:
         Friday, Saturday and Sunday are closed all day (Friday since
         2026-12-20). A date in
         ``unrestricted_dates`` is open all day (no weekend, no hour stop).
+        A date in ``early_reopen_hours`` reopens at that hour instead of 23:00.
         Exits are never affected by the schedule. The daily cap on losing
         trades is a separate gate (``daily_losing_trades_status``).
         """
@@ -657,12 +658,16 @@ class LiveStrategyRuntime:
             "2026-11-26",  # one day without the 14:00-23:00 weekday stop
         }
         unrestricted_date = local.date().isoformat() in unrestricted_dates
+        early_reopen_hours = {
+            "2026-12-24": 20,  # one evening: open from 20:00, not 23:00
+        }
+        reopen_hour = early_reopen_hours.get(local.date().isoformat(), 23)
         # Python weekday(): Mon=0 .. Fri=4, Sat=5, Sun=6.
         weekend = local.weekday() >= 5 and not unrestricted_date
         friday = local.weekday() == 4 and not unrestricted_date
         weekday_hours = (
             local.weekday() <= 3
-            and 14 <= local.hour < 23
+            and 14 <= local.hour < reopen_hour
             and not unrestricted_date
         )
         inactive = weekend or friday or weekday_hours
