@@ -67,7 +67,9 @@ from live.repository import LiveRepository  # noqa: E402
 DEFAULT_ENV_FILE = "/etc/polymarket-live/trader.env"
 DEFAULT_DB = "/opt/polymarket-btc-live/poly_live.sqlite3"
 CLOB_PATH = "/data/trades"
-OVERLAP_SECONDS = 3600
+# Every incremental run re-reads the last day: a handful of trades, and it keeps
+# refreshing statuses that change after the match. Rows are upserted by trade id.
+OVERLAP_SECONDS = 86_400
 STOP_AFTER_STALE_PAGES = 2
 INCREMENTAL_PAGE_CAP = 200
 BACKFILL_PAGE_CAP = 10_000
@@ -175,8 +177,11 @@ def fetch_clob_incremental(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Return (trades, truncated). Pages newest-first until the cursor sentinel.
 
-    In incremental mode, stop early once STOP_AFTER_STALE_PAGES consecutive pages
-    are entirely older than (watermark - OVERLAP_SECONDS). ``truncated`` is True
+    In incremental mode the request itself is bounded with ``after`` (unix
+    seconds), as the trader's reconciliation does: since 2026-12-21 the CLOB
+    intermittently answers HTTP 500 to the unbounded query. Also stop early
+    once STOP_AFTER_STALE_PAGES consecutive pages are entirely older than
+    (watermark - OVERLAP_SECONDS). ``truncated`` is True
     when the page cap was hit before the natural end -- the caller then must NOT
     advance the watermark (mirrors live/trade_window.py).
     """
@@ -187,6 +192,7 @@ def fetch_clob_incremental(
             floor = datetime.fromisoformat(anchor) - timedelta(seconds=OVERLAP_SECONDS)
     page_cap = BACKFILL_PAGE_CAP if full else INCREMENTAL_PAGE_CAP
 
+    base_params = {"after": str(int(floor.timestamp()))} if floor is not None else {}
     trades: list[dict[str, Any]] = []
     cursor: str | None = None
     stale_pages = 0
@@ -196,7 +202,7 @@ def fetch_clob_incremental(
         while True:
             response = client.get(
                 config["clob_host"] + CLOB_PATH,
-                params={"next_cursor": cursor} if cursor else {},
+                params={**base_params, "next_cursor": cursor} if cursor else base_params,
                 headers=_l2_headers(config),
             )
             response.raise_for_status()
